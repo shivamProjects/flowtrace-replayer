@@ -474,15 +474,23 @@ function renderEvidencePages(doc, manifest, model, sectionTracker = null) {
   // R44: Compact Shared Evidence Associated-Step Index when duplicate references exist
   const sharedGroups = manifest.uniqueImages.filter((g) => (g.associatedSteps?.length || 0) > 1);
   if (sharedGroups.length > 0) {
-    renderSharedEvidenceIndex(doc, sharedGroups);
+    renderSharedEvidenceIndex(doc, sharedGroups, sectionTracker);
   }
 }
 
-function renderSharedEvidenceIndex(doc, sharedGroups) {
+function renderSharedEvidenceIndex(doc, sharedGroups, sectionTracker = null) {
   const indexSub = `${sharedGroups.length} shared screenshot(s) · Click an Evidence ID or step number to jump`;
   const titleH = layout.measureSectionTitleHeight(doc, 'Shared Evidence Reference Index', indexSub);
   layout.ensurePageSpace(doc, titleH + 46);
   const y0 = doc.y;
+  if (sectionTracker?.sections) {
+    try {
+      const pageNum = Math.max(1, doc.bufferedPageRange()?.count || 1);
+      sectionTracker.sections.set('section_evidence_index', { pageNum, y: y0 });
+    } catch {
+      // Ignore
+    }
+  }
   try {
     doc.addNamedDestination('section_evidence_index', 'XYZ', PAGE.marginLeft, Math.max(0, y0 - 8), null);
   } catch {

@@ -274,18 +274,20 @@ function renderReportContentsIndex(doc, model, evidenceManifest, sectionTracker,
   const hasHealing = model.healedSteps.length > 0;
   const hasEvidence =
     (evidenceManifest?.uniqueImages?.length || 0) + (evidenceManifest?.missingOrUnreadable?.length || 0) > 0;
+  const hasEvidenceIndex = (evidenceManifest?.counts?.duplicateReferences || 0) > 0;
   const hasParams = Boolean(profile?.includeParameters) && model.parameters.length > 0;
   const hasAudit =
     Boolean(profile?.includeAuditTrail) &&
     (model.auditTrail.length > 0 || (evidenceManifest?.uniqueImages?.length || 0) > 0);
 
-  // R33 / R43: Derive directly from the enabled & rendered section registry
+  // R33 / R43-A: Derive directly from the enabled & rendered section registry
   const rawItems = [
     ['Executive summary', 'section_summary'],
     hasAnalysis ? ['Execution analysis & slowest steps', 'section_analysis'] : null,
     hasHealing ? ['AI self-healing evidence', 'section_healing'] : null,
     ['Step execution details', 'section_step_details'],
     hasEvidence ? ['Visual execution evidence', 'section_evidence'] : null,
+    hasEvidenceIndex ? ['Shared evidence reference index', 'section_evidence_index'] : null,
     hasParams ? ['Execution parameters', 'section_parameters'] : null,
     hasAudit ? ['Audit trail & evidence hashes', 'section_audit'] : null,
     ['Technical metadata & integrity', 'section_metadata'],
@@ -373,12 +375,7 @@ function renderExecutionAnalysis(doc, model, sectionTracker = null) {
   }
 
   if (model.slowestSteps.length > 0) {
-    // R41: Reserve heading + table header + entire short table so heading never orphans
-    const neededH = 14 + 20 + Math.min(8, model.slowestSteps.length) * 24 + 8;
-    layout.ensurePageSpace(doc, neededH);
-    doc.font(FONTS.bold).fontSize(10).fillColor(COLORS.text).text('Slowest Executed Steps', PAGE.marginLeft, doc.y);
-    doc.y += 14;
-    layout.drawTable(doc, {
+    const slowestTableOpts = {
       keepShortTogether: true,
       columns: [
         { key: 'code', label: 'Step', width: 50, font: FONTS.bold },
@@ -386,44 +383,51 @@ function renderExecutionAnalysis(doc, model, sectionTracker = null) {
         { key: 'durationLabel', label: 'Duration', width: 70, align: 'right', font: FONTS.bold },
       ],
       rows: model.slowestSteps,
-    });
+    };
+    // R41-A: Reserve heading + exact table height before rendering
+    layout.ensurePageSpace(doc, 14 + layout.measureTableReservation(doc, slowestTableOpts));
+    doc.font(FONTS.bold).fontSize(10).fillColor(COLORS.text).text('Slowest Executed Steps', PAGE.marginLeft, doc.y);
+    doc.y += 14;
+    layout.drawTable(doc, { ...slowestTableOpts, skipInitialEnsure: true });
   }
 }
 
 function renderHealingSummary(doc, model, evidenceManifest, sectionTracker = null) {
   if (model.healedSteps.length === 0) return;
 
-  layout.ensurePageSpace(doc, 100);
-  layout.addBookmark(doc, 'AI Self-Healing', 'section_healing', doc.y);
-  recordSectionLocation(doc, sectionTracker, 'section_healing');
-  layout.drawSectionTitle(doc, 'AI Self-Healing Evidence', `${model.healedSteps.length} locator recovery event(s)`);
-
-  layout.drawTable(doc, {
-    columns: [
-      { key: 'code', label: 'Step', width: 42, font: FONTS.bold },
-      { key: 'description', label: 'Action', width: 120 },
-      { key: 'originalLocator', label: 'Original Locator', width: 135, fontSize: 7.5 },
-      { key: 'recoveredLocator', label: 'Recovered Locator', width: 145, fontSize: 7.5 },
-      {
-        key: 'evidenceLabel',
-        label: 'Evidence',
-        width: PAGE.contentWidth - 442,
-        align: 'right',
-        color: (r) => (r.destName ? COLORS.link : COLORS.textMuted),
-        goTo: (r) => r.destName,
-      },
-    ],
-    rows: model.healedSteps.map((s) => {
-      const ev = evidenceManifest?.stepToEvidence?.get(s.code);
-      return {
-        code: s.code,
-        description: s.description,
-        originalLocator: s.originalLocator || '—',
-        recoveredLocator: s.recoveredLocator || s.healStrategy || 'Recovered',
-        evidenceLabel: ev ? ev.evidenceId : '—',
-        destName: ev ? ev.destName : undefined,
-      };
-    }),
+  layout.drawSectionWithTable(doc, {
+    title: 'AI Self-Healing Evidence',
+    subtitle: `${model.healedSteps.length} locator recovery event(s)`,
+    destName: 'section_healing',
+    bookmarkTitle: 'AI Self-Healing',
+    sectionTracker,
+    tableOptions: {
+      columns: [
+        { key: 'code', label: 'Step', width: 42, font: FONTS.bold },
+        { key: 'description', label: 'Action', width: 120 },
+        { key: 'originalLocator', label: 'Original Locator', width: 135, fontSize: 7.5 },
+        { key: 'recoveredLocator', label: 'Recovered Locator', width: 145, fontSize: 7.5 },
+        {
+          key: 'evidenceLabel',
+          label: 'Evidence',
+          width: PAGE.contentWidth - 442,
+          align: 'right',
+          color: (r) => (r.destName ? COLORS.link : COLORS.textMuted),
+          goTo: (r) => r.destName,
+        },
+      ],
+      rows: model.healedSteps.map((s) => {
+        const ev = evidenceManifest?.stepToEvidence?.get(s.code);
+        return {
+          code: s.code,
+          description: s.description,
+          originalLocator: s.originalLocator || '—',
+          recoveredLocator: s.recoveredLocator || s.healStrategy || 'Recovered',
+          evidenceLabel: ev ? ev.evidenceId : '—',
+          destName: ev ? ev.destName : undefined,
+        };
+      }),
+    },
   });
 }
 
@@ -432,17 +436,8 @@ function renderStepTimeline(doc, model, evidenceManifest, sectionTracker = null)
   const hasExcluded = Array.from(evidenceManifest?.stepToEvidence?.values() || []).some(
     (e) => e.state === 'Excluded by profile',
   );
-  const legendSuffix = hasExcluded ? ' · EXCLUDED = omitted by profile · N/A = unexecuted' : '';
+  const legendSuffix = hasExcluded ? ' · Omitted = excluded by report profile · N/A = unexecuted' : '';
   const stepSubtitle = `${model.steps.length} step(s)${phaseSub} · Click E-XXX to jump to screenshot${legendSuffix}`;
-
-  // R41: Reserve heading + table header + phase header (if any) + first row so heading never orphans
-  const titleH = layout.measureSectionTitleHeight(doc, 'Step Execution Details', stepSubtitle);
-  const firstStepReserve = model.phases.length > 0 ? 20 + 22 + 34 : 20 + 34;
-  layout.ensurePageSpace(doc, titleH + firstStepReserve);
-
-  layout.addBookmark(doc, 'Step Execution Details', 'section_step_details', doc.y);
-  recordSectionLocation(doc, sectionTracker, 'section_step_details');
-  layout.drawSectionTitle(doc, 'Step Execution Details', stepSubtitle, 'section_step_details', doc.y);
 
   // R35: Build phase-grouped rows when phases exist, with subtle failed/healed row backgrounds
   const phaseMap = new Map();
@@ -472,20 +467,20 @@ function renderStepTimeline(doc, model, evidenceManifest, sectionTracker = null)
     }
 
     const ev = evidenceManifest?.stepToEvidence?.get(s.code);
-    // R46: Distinguish excluded-by-profile, N/A, missing, and unreadable from captured evidence
+    // R46-A: Concise non-wrapping evidence labels
     let evidenceLabel = '—';
     let evDestName = undefined;
     if (ev?.destName && ev?.evidenceId) {
       evidenceLabel = ev.evidenceId;
       evDestName = ev.destName;
     } else if (ev?.state === 'Excluded by profile') {
-      evidenceLabel = 'EXCLUDED';
+      evidenceLabel = 'Omitted';
     } else if (ev?.state === 'Not applicable') {
       evidenceLabel = 'N/A';
     } else if (ev?.state === 'Missing expected capture') {
-      evidenceLabel = 'MISSING';
+      evidenceLabel = 'Missing';
     } else if (ev?.state === 'Unreadable') {
-      evidenceLabel = 'UNREAD';
+      evidenceLabel = 'Unread';
     }
 
     const statusText =
@@ -515,79 +510,82 @@ function renderStepTimeline(doc, model, evidenceManifest, sectionTracker = null)
     });
   }
 
-  layout.drawTable(doc, {
-    keepShortTogether: rows.length <= 8,
-    continuationLabel: 'Step Execution Details (Continuation)',
-    columns: [
-      { key: 'code', label: 'Step', width: 42, font: FONTS.bold, color: () => COLORS.textMuted },
-      { key: 'description', subtitleKey: 'detailSubtitle', label: 'Recorded action', width: PAGE.contentWidth - 236 },
-      {
-        key: 'resultLabel',
-        label: 'Result',
-        width: 92,
-        font: FONTS.bold,
-        // R08: UNEXECUTED and SKIPPED in neutral slate gray, never green
-        color: (r) =>
-          r.status === 'failed'
-            ? COLORS.failed
-            : r.status === 'unexecuted' || r.status === 'skipped' || r.status === 'unknown'
-              ? COLORS.neutral
-              : r.healed
-                ? COLORS.warning
-                : COLORS.passed,
-      },
-      { key: 'durationLabel', label: 'Time', width: 50, align: 'right' },
-      {
-        key: 'evidenceLabel',
-        label: 'Evidence',
-        width: 52,
-        align: 'right',
-        color: (r) => (r.evDestName ? COLORS.link : COLORS.textMuted),
-        goTo: (r) => r.evDestName,
-      },
-    ],
-    rows,
+  layout.drawSectionWithTable(doc, {
+    title: 'Step Execution Details',
+    subtitle: stepSubtitle,
+    destName: 'section_step_details',
+    bookmarkTitle: 'Step Execution Details',
+    sectionTracker,
+    tableOptions: {
+      keepShortTogether: rows.length <= 8,
+      continuationLabel: 'Step Execution Details (Continuation)',
+      columns: [
+        { key: 'code', label: 'Step', width: 42, font: FONTS.bold, color: () => COLORS.textMuted },
+        { key: 'description', subtitleKey: 'detailSubtitle', label: 'Recorded action', width: PAGE.contentWidth - 236 },
+        {
+          key: 'resultLabel',
+          label: 'Result',
+          width: 92,
+          font: FONTS.bold,
+          // R08: UNEXECUTED and SKIPPED in neutral slate gray, never green
+          color: (r) =>
+            r.status === 'failed'
+              ? COLORS.failed
+              : r.status === 'unexecuted' || r.status === 'skipped' || r.status === 'unknown'
+                ? COLORS.neutral
+                : r.healed
+                  ? COLORS.warning
+                  : COLORS.passed,
+        },
+        { key: 'durationLabel', label: 'Time', width: 50, align: 'right' },
+        {
+          key: 'evidenceLabel',
+          label: 'Evidence',
+          width: 52,
+          align: 'right',
+          color: (r) => (r.evDestName ? COLORS.link : COLORS.textMuted),
+          goTo: (r) => r.evDestName,
+        },
+      ],
+      rows,
+    },
   });
 }
 
 function renderExecutionParameters(doc, model, profile, sectionTracker = null) {
   if (!profile.includeParameters || model.parameters.length === 0) return;
 
-  const titleH = layout.measureSectionTitleHeight(doc, 'Execution Parameters', 'Sanitized run input inventory');
-  const reserveRows = Math.min(8, model.parameters.length);
-  layout.ensurePageSpace(doc, titleH + 20 + reserveRows * 22 + 8);
-  layout.addBookmark(doc, 'Execution Parameters', 'section_parameters', doc.y);
-  recordSectionLocation(doc, sectionTracker, 'section_parameters');
-  layout.drawSectionTitle(doc, 'Execution Parameters', 'Sanitized run input inventory', 'section_parameters', doc.y);
-
-  layout.drawTable(doc, {
-    keepShortTogether: true,
-    columns: [
-      { key: 'key', label: 'Parameter', width: 180, font: FONTS.bold },
-      { key: 'value', label: 'Value', width: PAGE.contentWidth - 180 },
-    ],
-    rows: model.parameters,
+  layout.drawSectionWithTable(doc, {
+    title: 'Execution Parameters',
+    subtitle: 'Sanitized run input inventory',
+    destName: 'section_parameters',
+    bookmarkTitle: 'Execution Parameters',
+    sectionTracker,
+    tableOptions: {
+      keepShortTogether: true,
+      columns: [
+        { key: 'key', label: 'Parameter', width: 180, font: FONTS.bold },
+        { key: 'value', label: 'Value', width: PAGE.contentWidth - 180 },
+      ],
+      rows: model.parameters,
+    },
   });
 }
 
 function renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker = null) {
   const hasAuditEvents = profile.includeAuditTrail && model.auditTrail.length > 0;
   const hasEvidenceHashes = profile.includeAuditTrail && (manifest?.uniqueImages?.length || 0) > 0;
+  const isAuditProfile = profile.name === 'audit';
 
-  if (hasAuditEvents || hasEvidenceHashes) {
-    const auditTitle = hasAuditEvents ? 'Audit Trail & Evidence Hashes' : 'Evidence Hash Manifest';
-    const auditSub = hasAuditEvents
-      ? `${model.auditTrail.length} reported activity record(s) (external verification/signing tracked separately)`
-      : 'SHA-256 checksums computed from captured evidence bytes';
-    const titleH = layout.measureSectionTitleHeight(doc, auditTitle, auditSub);
-    const auditTableReserve = hasAuditEvents ? 20 + Math.min(8, model.auditTrail.length) * 22 + 8 : 20 + 24;
-    layout.ensurePageSpace(doc, titleH + auditTableReserve);
-    layout.addBookmark(doc, 'Audit Trail', 'section_audit', doc.y);
-    recordSectionLocation(doc, sectionTracker, 'section_audit');
-    layout.drawSectionTitle(doc, auditTitle, auditSub, 'section_audit', doc.y);
-
-    if (hasAuditEvents) {
-      layout.drawTable(doc, {
+  if (hasAuditEvents) {
+    const auditSub = `${model.auditTrail.length} reported activity record(s) (external verification/signing tracked separately)`;
+    layout.drawSectionWithTable(doc, {
+      title: 'Audit Trail & Evidence Hashes',
+      subtitle: auditSub,
+      destName: 'section_audit',
+      bookmarkTitle: 'Audit Trail',
+      sectionTracker,
+      tableOptions: {
         keepShortTogether: true,
         columns: [
           { key: 'timestamp', label: 'Timestamp', width: 130 },
@@ -599,27 +597,46 @@ function renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker =
           username: a.username || '—',
           action: a.action || a.description || '—',
         })),
-      });
-    }
+      },
+    });
+  }
 
-    // R47: Authoritative SHA-256 manifest computed directly from captured evidence bytes
-    if (hasEvidenceHashes) {
-      layout.drawTable(doc, {
-        keepShortTogether: manifest.uniqueImages.length <= 8,
-        continuationLabel: 'Evidence Hash Manifest (Continuation)',
-        columns: [
-          { key: 'evidenceId', label: 'Evidence', width: 64, font: FONTS.bold },
-          { key: 'stepCode', label: 'Primary Step', width: 72 },
-          { key: 'shaPrefix', label: 'SHA-256 (computed)', width: PAGE.contentWidth - 236, fontSize: 7.5 },
-          { key: 'state', label: 'Capture State', width: 100, align: 'right' },
-        ],
-        rows: manifest.uniqueImages.map((g) => ({
-          evidenceId: g.evidenceId,
-          stepCode: `Step ${g.step.code}`,
-          shaPrefix: g.sha256 ? `${g.sha256.slice(0, 24)}…` : '—',
-          state: g.state,
-        })),
+  // R47-A: Full 64-hex SHA-256 in Audit profile; clearly labeled prefix in Standard
+  if (hasEvidenceHashes) {
+    const hashTableOpts = {
+      keepShortTogether: manifest.uniqueImages.length <= 8,
+      continuationLabel: 'Evidence Hash Manifest (Continuation)',
+      columns: [
+        { key: 'evidenceId', label: 'Evidence', width: 58, font: FONTS.bold },
+        { key: 'stepCode', label: 'Primary Step', width: 68 },
+        {
+          key: 'shaDisplay',
+          label: isAuditProfile ? 'SHA-256 (64-hex, computed)' : 'SHA-256 Prefix (computed)',
+          width: PAGE.contentWidth - 206,
+          font: FONTS.mono,
+          fontSize: isAuditProfile ? 6.8 : 7.5,
+        },
+        { key: 'state', label: 'Capture State', width: 80, align: 'right' },
+      ],
+      rows: manifest.uniqueImages.map((g) => ({
+        evidenceId: g.evidenceId,
+        stepCode: `Step ${g.step.code}`,
+        shaDisplay: g.sha256 ? (isAuditProfile ? g.sha256 : `${g.sha256.slice(0, 16)}…`) : '—',
+        state: g.state,
+      })),
+    };
+
+    if (!hasAuditEvents) {
+      layout.drawSectionWithTable(doc, {
+        title: 'Evidence Hash Manifest',
+        subtitle: 'SHA-256 checksums computed from captured evidence bytes',
+        destName: 'section_audit',
+        bookmarkTitle: 'Evidence Hash Manifest',
+        sectionTracker,
+        tableOptions: hashTableOpts,
       });
+    } else {
+      layout.drawTable(doc, hashTableOpts);
     }
   }
 

@@ -346,14 +346,33 @@ try {
       assert.ok(destP.has(t), `R32/R43 (${profileName}): /GoTo target "${t}" exists in /Dests`);
     }
     if (profileName === 'compact') {
-      assert.ok(extracted.includes('EXCLUDED'), 'R46: Compact profile labels excluded evidence explicitly');
+      assert.ok(extracted.includes('Omitted'), 'R46-A: Compact profile labels excluded evidence as Omitted');
+      assert.equal(extracted.includes('EXCLUDE\nD'), false, 'R46-A: Compact label must not wrap mid-word');
     }
     if (profileName === 'audit') {
       assert.ok(destP.has('section_evidence_index'), 'R44: Shared evidence reference index exists');
       assert.ok(extracted.includes('SHA-256'), 'R47: Audit profile includes computed evidence hash manifest');
+      assert.ok(/[0-9a-f]{32,}/i.test(extracted), 'R47-A: Audit profile includes full 64-hex SHA-256');
     }
   }
-  pass('reportV2/R39-R43-R44-R45-R46-R47-pdf-extraction-and-profiles');
+
+  // R39-A: Compact profile WITHOUT scriptParameters still redacts conservative password-like step values
+  const compactNoParamsGen = new ReportGenerator('exec-r39-noparams', 'run-r39-noparams', 'SEC-02', tmpDir);
+  const compactNoParamsOut = await compactNoParamsGen.generateV2PDFReport({
+    executionId: 'exec-r39-noparams',
+    runId: 'run-r39-noparams',
+    scriptCode: 'SEC-02',
+    scriptName: 'Compact No-Params Redaction Check',
+    status: 'PASSED',
+    results: [
+      { stepIndex: 0, action: 'fill', description: 'Procurement step 3', value: 'SuperSecretPassword!', status: 'passed', durationMs: 100 },
+      { stepIndex: 1, action: 'fill', description: 'Generic step', inputType: 'password', value: 'MyRawPass987', status: 'passed', durationMs: 100 },
+    ],
+  }, { profile: 'compact' });
+  const compactNoParamsText = extractPdfText(fs.readFileSync(compactNoParamsOut.pdfPath));
+  assert.equal(compactNoParamsText.includes('SuperSecretPassword!'), false, 'R39-A: SuperSecretPassword! must be redacted in Compact without scriptParameters');
+  assert.equal(compactNoParamsText.includes('MyRawPass987'), false, 'R39-A: inputType=password must be redacted in Compact');
+  pass('reportV2/R39-A-R46-A-R47-A-compact-no-params-omitted-and-full-hash');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

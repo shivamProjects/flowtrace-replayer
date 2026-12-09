@@ -100,6 +100,8 @@ function redactTextSecrets(text, knownSecrets = []) {
   str = str.replace(/(Basic\s+)[A-Za-z0-9+/]+=*/gi, '$1[REDACTED]');
   str = str.replace(/(password\s*[:=]\s*)\S+/gi, '$1[REDACTED]');
   str = str.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b/g, '[REDACTED]');
+  str = str.replace(/\b(?:tok|sk|pk|ghp|glpat)_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]');
+  str = str.replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]');
   if (Array.isArray(knownSecrets) && knownSecrets.length > 0) {
     for (const secret of knownSecrets) {
       if (secret && str.includes(secret)) {
@@ -108,6 +110,16 @@ function redactTextSecrets(text, knownSecrets = []) {
     }
   }
   return str;
+}
+
+function isConservativeSecretStepValue(val) {
+  if (val === null || val === undefined) return false;
+  const s = String(val).trim();
+  if (!s || s === '[REDACTED]') return false;
+  if (/\b(?:secret|password|passwd)\b/i.test(s) || /secretpassword/i.test(s)) return true;
+  if (/^(?:tok|sk|pk|ghp|glpat)_[A-Za-z0-9_-]{8,}$/i.test(s)) return true;
+  if (/^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(s)) return true;
+  return false;
 }
 
 function sanitizeUrl(rawUrl, knownSecrets = []) {
@@ -332,7 +344,9 @@ function buildReportModel(executionData = {}, options = {}) {
       Boolean(s.isSensitive || s.sensitive) ||
       String(s.inputType || s.fieldType || s.targetType || '').toLowerCase() === 'password' ||
       SECRET_KEY_RE.test(stepMetaText) ||
-      (s.value !== undefined && s.value !== null && knownSecrets.includes(String(s.value).trim()));
+      (s.value !== undefined &&
+        s.value !== null &&
+        (knownSecrets.includes(String(s.value).trim()) || isConservativeSecretStepValue(s.value)));
 
     return {
       stepIndex,
