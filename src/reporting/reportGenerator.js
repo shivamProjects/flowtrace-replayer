@@ -2084,7 +2084,7 @@ class ReportGenerator {
    * Does not mutate process-wide environment variables.
    */
   async generateV2PDFReport(executionData, options = {}) {
-    const { resolveProfile, PAGE } = require("./reportConfig");
+    const { resolveProfile, PAGE, COLORS, FONTS } = require("./reportConfig");
     const { buildReportModel } = require("./reportModel");
     const layout = require("./reportLayout");
     const sections = require("./reportSections");
@@ -2105,6 +2105,7 @@ class ReportGenerator {
     const pdfPath = options.outputPath || path.join(this.executionReportDir, fileName);
 
     const manifest = await prepareEvidenceManifest(model, this.screenshotsDir, profile);
+    const sectionTracker = { sections: new Map(), contentsRows: [] };
 
     return new Promise((resolve, reject) => {
       try {
@@ -2122,30 +2123,44 @@ class ReportGenerator {
         doc.pipe(stream);
 
         // 1. Executive summary + inline Failure Analysis callout + optional Contents index
-        sections.renderExecutiveSummary(doc, model, manifest);
+        sections.renderExecutiveSummary(doc, model, manifest, sectionTracker);
 
         // 2. Execution analysis (phase timings, slowest executed steps)
         if (profile.includeAnalysis) {
-          sections.renderExecutionAnalysis(doc, model);
+          sections.renderExecutionAnalysis(doc, model, sectionTracker);
         }
 
         // 3. AI self-healing evidence
         if (model.healedSteps.length > 0) {
-          sections.renderHealingSummary(doc, model, manifest);
+          sections.renderHealingSummary(doc, model, manifest, sectionTracker);
         }
 
         // 4. Complete step execution timeline with clickable Evidence links
-        sections.renderStepTimeline(doc, model, manifest);
+        sections.renderStepTimeline(doc, model, manifest, sectionTracker);
 
         // 5. Visual screenshot evidence appendix (content-fit cards, back-links)
-        renderEvidencePages(doc, manifest, model);
+        renderEvidencePages(doc, manifest, model, sectionTracker);
 
         // 6. Execution parameters, audit trail, technical metadata & inventory
         sections.renderExecutionParameters(doc, model, profile);
-        sections.renderAuditAndIntegrity(doc, model, manifest, profile);
+        sections.renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker);
 
-        // Stamp page footers across all pages
+        // Stamp exact section page numbers into Page 1 Contents index + footers across all pages
         const pageRange = doc.bufferedPageRange();
+        for (const row of sectionTracker.contentsRows) {
+          const loc = sectionTracker.sections.get(row.dest);
+          if (loc && row.pageIndex < pageRange.count) {
+            doc.switchToPage(pageRange.start + row.pageIndex);
+            doc
+              .font(FONTS.regular)
+              .fontSize(8)
+              .fillColor(COLORS.textMuted)
+              .text(`p. ${loc.pageNum}`, PAGE.marginLeft, row.y, {
+                width: PAGE.contentWidth - 12,
+                align: 'right',
+              });
+          }
+        }
         for (let p = 0; p < pageRange.count; p++) {
           doc.switchToPage(pageRange.start + p);
           layout.drawFooter(doc, p + 1, pageRange.count, model.run.runId);
@@ -2162,6 +2177,7 @@ class ReportGenerator {
             pageCount: pageRange.count,
             profile: profile.name,
             model,
+            manifest,
           });
         });
         stream.on("error", reject);
