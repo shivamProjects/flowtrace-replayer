@@ -11,27 +11,22 @@ const os = require('node:os');
 const path = require('node:path');
 const SpecRunner = require('../run/specRunner');
 const ReportGenerator = require('../reporting/reportGenerator');
+const S3Helper = require('../utils/s3Helper');
+const logger = require('../services/logger');
+const { loadRuntimeConfig, getMaskedConfigSummary } = require('../config/runtimeConfig');
 const { CallbackClient } = require('../platform/callbackClient');
 const { CallbackJournal } = require('../platform/callbackJournal');
 
-const CONTROL_PLANE_URL = (
-  process.env.FLOWTRACE_CONTROL_PLANE_URL ||
-  process.env.FLOWTRACE_API_URL ||
-  'http://localhost:3200'
-).replace(/\/+$/, '');
-
-const WORKER_NODE_ID =
-  process.env.FLOWTRACE_WORKER_NODE_ID ||
-  process.env.WORKER_NODE_ID ||
-  `worker-${process.pid}-${require('os').hostname()}`;
-
-const WORKER_API_KEY = process.env.FLOWTRACE_WORKER_API_KEY || process.env.FLOWTRACE_API_KEY || null;
-
-const POLL_INTERVAL_ACTIVE_MS = Number(process.env.POLL_INTERVAL_ACTIVE_MS || 1000);
-const POLL_INTERVAL_IDLE_MS = Number(process.env.POLL_INTERVAL_IDLE_MS || 5000);
+const config = loadRuntimeConfig();
+const CONTROL_PLANE_URL = config.controlPlaneUrl;
+const WORKER_NODE_ID = config.workerNodeId;
+const WORKER_API_KEY = config.workerApiKey;
+const POLL_INTERVAL_ACTIVE_MS = config.pollIntervalActiveMs;
+const POLL_INTERVAL_IDLE_MS = config.pollIntervalIdleMs;
 
 let running = false;
 let shouldStop = false;
+let activeRunPromise = null;
 
 async function claimWork() {
   const url = `${CONTROL_PLANE_URL}/api/v1/internal/work/claim`;
@@ -228,21 +223,38 @@ async function executeRun(claimData) {
 
       if (pdfPath && fs.existsSync(pdfPath)) {
         const pdfBytes = fs.readFileSync(pdfPath);
-        const form = new FormData();
-        form.append('kind', 'report');
-        form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), path.basename(pdfPath));
-        const uploadRes = await fetch(`${CONTROL_PLANE_URL}/api/v1/runs/${runId}/artifacts`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${executionToken}`,
-          },
-          body: form,
-        });
-        if (uploadRes.ok) {
-          console.log(`[${runId}] PDF report uploaded (${pdfBytes.byteLength} bytes)`);
-        } else {
-          const errText = await uploadRes.text().catch(() => '');
-          console.warn(`[${runId}] PDF report upload returned HTTP ${uploadRes.status}: ${errText}`);
+        if (config.pdfUploadTarget === 'control-plane' || config.pdfUploadTarget === 'both') {
+          const form = new FormData();
+          form.append('kind', 'report');
+          form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), path.basename(pdfPath));
+          const uploadRes = await fetch(`${CONTROL_PLANE_URL}/api/v1/runs/${runId}/artifacts`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${executionToken}`,
+            },
+            body: form,
+          });
+          if (uploadRes.ok) {
+            logger.info('PDF report uploaded to Control Plane', { runId, bytes: pdfBytes.byteLength });
+          } else {
+            const errText = await uploadRes.text().catch(() => '');
+            logger.warn('PDF report upload returned non-OK status', {
+              runId,
+              status: uploadRes.status,
+              detail: errText.slice(0, 300),
+            });
+          }
+        }
+
+        if (config.pdfUploadTarget === 's3' || config.pdfUploadTarget === 'both') {
+          try {
+            const s3 = new S3Helper();
+            const s3Key = `${runId}/${path.basename(pdfPath)}`;
+            const s3Res = await s3.uploadFile(pdfPath, s3Key);
+            logger.info('PDF report archived to S3', { runId, s3Key, url: s3Res.url });
+          } catch (s3Err) {
+            logger.warn('S3 PDF archival failed', { runId, error: s3Err.message });
+          }
         }
       }
     } catch (pdfErr) {
@@ -306,20 +318,21 @@ async function verifyWorkerCredentials() {
 async function startWorkerLoop() {
   if (running) return;
   running = true;
-  console.log(`[worker] FlowTrace Autonomous Worker started. Node ID: ${WORKER_NODE_ID}`);
-  console.log(`[worker] Connecting to Control Plane: ${CONTROL_PLANE_URL}`);
+  logger.info('FlowTrace Autonomous Worker started', getMaskedConfigSummary(config));
   await verifyWorkerCredentials();
 
   while (!shouldStop) {
     let claimed = false;
     try {
       // Flush any pending durable journaled outbox entries
-      await CallbackJournal.flushAll((msg) => console.log(`[worker] ${msg}`));
+      await CallbackJournal.flushAll((msg) => logger.info(msg));
 
       const claimResult = await claimWork();
       if (claimResult && claimResult.claimed && claimResult.run) {
         claimed = true;
-        await executeRun(claimResult);
+        activeRunPromise = executeRun(claimResult);
+        await activeRunPromise;
+        activeRunPromise = null;
       }
     } catch (err) {
       console.error(`[worker] Polling cycle error: ${err.message}`);
@@ -337,20 +350,28 @@ function stopWorker() {
   shouldStop = true;
 }
 
+async function gracefulShutdown(signal) {
+  if (shouldStop) return;
+  shouldStop = true;
+  logger.info('Worker shutting down — draining active run', { signal });
+  if (activeRunPromise) {
+    await Promise.race([
+      activeRunPromise.catch(() => {}),
+      new Promise((r) => setTimeout(r, 30_000)),
+    ]);
+  }
+  await CallbackJournal.flushAll((msg) => logger.info(msg)).catch(() => {});
+  process.exit(0);
+}
+
 if (require.main === module) {
   startWorkerLoop().catch((err) => {
-    console.error(`[worker] Fatal error: ${err.message}`);
+    logger.error('Worker fatal error', { error: err.message });
     process.exit(1);
   });
 
-  process.on('SIGINT', () => {
-    console.log('\n[worker] Interrupted. Stopping...');
-    stopWorker();
-  });
-  process.on('SIGTERM', () => {
-    console.log('\n[worker] Terminating. Stopping...');
-    stopWorker();
-  });
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 module.exports = { startWorkerLoop, stopWorker, claimWork, executeRun, verifyWorkerCredentials };
