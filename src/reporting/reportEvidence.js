@@ -726,32 +726,59 @@ function getDirSizeBytes(dirPath) {
   return total;
 }
 
-function getTotalRecoveryBytes(spoolDir) {
+function getTotalRecoveryBytes(
+  spoolDir = null,
+  workerReportsDir = getDefaultWorkerReportsDir(),
+  activeCleanupDirs = [],
+) {
   const targetSpoolDir = spoolDir || getDefaultSpoolDir();
-  if (!fs.existsSync(targetSpoolDir)) return 0;
-  let total = getDirSizeBytes(targetSpoolDir);
+  const activeSet = new Set((activeCleanupDirs || []).map((d) => path.resolve(d)));
   const countedDirs = new Set();
-  for (const file of fs.readdirSync(targetSpoolDir)) {
-    if (!file.endsWith('.json') || file.endsWith('.deadletter.json')) continue;
-    try {
-      const entry = JSON.parse(fs.readFileSync(path.join(targetSpoolDir, file), 'utf8'));
-      if (entry.cleanupDir) {
-        const resolved = path.resolve(entry.cleanupDir);
-        if (!countedDirs.has(resolved) && fs.existsSync(resolved)) {
-          countedDirs.add(resolved);
-          total += getDirSizeBytes(resolved);
-        }
-      } else {
-        for (const p of [entry.pdfPath, entry.jsonPath]) {
-          if (p && fs.existsSync(p)) {
-            total += fs.statSync(p).size;
+  let total = 0;
+
+  if (fs.existsSync(targetSpoolDir)) {
+    // Counts ALL spool metadata including dead-letter files
+    total += getDirSizeBytes(targetSpoolDir);
+    for (const file of fs.readdirSync(targetSpoolDir)) {
+      if (!file.endsWith('.json') || file.endsWith('.deadletter.json')) continue;
+      try {
+        const entry = JSON.parse(fs.readFileSync(path.join(targetSpoolDir, file), 'utf8'));
+        if (entry.cleanupDir) {
+          const resolved = path.resolve(entry.cleanupDir);
+          if (!activeSet.has(resolved) && !countedDirs.has(resolved) && fs.existsSync(resolved)) {
+            countedDirs.add(resolved);
+            total += getDirSizeBytes(resolved);
+          }
+        } else {
+          for (const p of [entry.pdfPath, entry.jsonPath]) {
+            if (p && fs.existsSync(p)) {
+              total += fs.statSync(p).size;
+            }
           }
         }
+      } catch {
+        // Ignore malformed entry
       }
-    } catch {
-      // Ignore malformed entry
     }
   }
+
+  // Also count ALL retained directories under workerReportsDir (dead-lettered, orphaned, failed-gen, quota-rejected)
+  if (workerReportsDir && fs.existsSync(workerReportsDir)) {
+    for (const entry of fs.readdirSync(workerReportsDir, { withFileTypes: true })) {
+      const full = path.join(workerReportsDir, entry.name);
+      const resolved = path.resolve(full);
+      if (activeSet.has(resolved) || countedDirs.has(resolved)) continue;
+      if (entry.isDirectory()) {
+        countedDirs.add(resolved);
+        total += getDirSizeBytes(resolved);
+      } else if (entry.isFile()) {
+        try {
+          total += fs.statSync(resolved).size;
+        } catch {}
+      }
+    }
+  }
+
   return total;
 }
 
@@ -955,6 +982,7 @@ async function uploadSingleArtifact({
       const up = await s3.uploadFile(filePath, storageKey, {
         contentType,
         skipFolderPrefix: true,
+        ifNoneMatch: true,
       });
       const uploadAccepted = Boolean(up && (up.etag || up.key));
       let checksumOk = false;

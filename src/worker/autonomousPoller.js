@@ -159,15 +159,7 @@ async function executeRun(claimData) {
   const isAttemptFenced = () => Boolean(leaseFenced || callbackClient.fenced);
   const orgId = run.organizationId || run.orgId || 'default';
 
-  async function generateAndPublishTerminalReports({
-    status,
-    executionRequest = {},
-    plannedSteps = [],
-    results = [],
-    outputs = undefined,
-    healCount = 0,
-    errorMessage = undefined,
-  }) {
+  async function generateAndPublishTerminalReports(terminalResult) {
     if (isAttemptFenced()) {
       logger.warn('Skipping report publication because attempt is fenced/superseded', { runId });
       if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
@@ -175,6 +167,18 @@ async function executeRun(claimData) {
       }
       return { fenced: true, cleanedUp: false };
     }
+
+    const {
+      status,
+      executionRequest = {},
+      plannedSteps = [],
+      results = [],
+      outputs = undefined,
+      healCount = 0,
+      errorMessage = undefined,
+      durationMs,
+      endTimeIso,
+    } = terminalResult;
 
     const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
     const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
@@ -187,8 +191,8 @@ async function executeRun(claimData) {
       scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
       status,
       startTime: new Date(startTime).toISOString(),
-      endTime: new Date().toISOString(),
-      duration: Date.now() - startTime,
+      endTime: endTimeIso,
+      duration: durationMs,
       attempt: run.attemptCount || 1,
       recordingVersion: executionRequest.recordingVersion || run.recordingVersion || undefined,
       environmentName: executionRequest.environmentName || undefined,
@@ -288,7 +292,9 @@ async function executeRun(claimData) {
 
     await runner.close();
 
-    const totalDuration = Date.now() - startTime;
+    const finishedAtMs = Date.now();
+    const totalDuration = finishedAtMs - startTime;
+    const endTimeIso = new Date(finishedAtMs).toISOString();
 
     if (isAttemptFenced()) {
       console.log(`[${runId}] Attempt was fenced/superseded mid-flight. Halting callback finalization and skipping publication.`);
@@ -308,6 +314,8 @@ async function executeRun(claimData) {
           results: replayResult.results || [],
           outputs: replayResult.outputs || undefined,
           healCount: replayResult.healCount || 0,
+          durationMs: totalDuration,
+          endTimeIso,
         });
       } catch (cancelReportErr) {
         logger.warn('Cancelled-run report generation failed; preserving execution directory', {
@@ -322,16 +330,20 @@ async function executeRun(claimData) {
       await callbackClient.postOutputs(replayResult.outputs);
     }
 
+    const terminalResult = {
+      status: replayResult.success ? 'PASSED' : 'FAILED',
+      executionRequest,
+      plannedSteps: steps,
+      results: replayResult.results || [],
+      outputs: replayResult.outputs || undefined,
+      healCount: replayResult.healCount || 0,
+      errorMessage: replayResult.error || undefined,
+      durationMs: totalDuration,
+      endTimeIso,
+    };
+
     try {
-      await generateAndPublishTerminalReports({
-        status: replayResult.success ? 'PASSED' : 'FAILED',
-        executionRequest,
-        plannedSteps: steps,
-        results: replayResult.results || [],
-        outputs: replayResult.outputs || undefined,
-        healCount: replayResult.healCount || 0,
-        errorMessage: replayResult.error || undefined,
-      });
+      await generateAndPublishTerminalReports(terminalResult);
     } catch (pdfErr) {
       logger.warn('Report generation/publication failed; keeping execution outcome independent', {
         runId,
@@ -342,27 +354,40 @@ async function executeRun(claimData) {
     await callbackClient.postComplete(
       {
         runId,
-        status: replayResult.success ? 'PASSED' : 'FAILED',
-        durationMs: totalDuration,
-        healed: (replayResult.healCount || 0) > 0,
-        healCount: replayResult.healCount || 0,
-        errorMessage: replayResult.error || undefined,
+        status: terminalResult.status,
+        durationMs: terminalResult.durationMs,
+        healed: terminalResult.healCount > 0,
+        healCount: terminalResult.healCount,
+        errorMessage: terminalResult.errorMessage,
       },
       { attemptCount: run.attemptCount || 1 }
     );
 
-    console.log(`[${runId}] Completed (success: ${replayResult.success}) in ${totalDuration}ms`);
+    console.log(`[${runId}] Completed (status: ${terminalResult.status}) in ${terminalResult.durationMs}ms`);
   } catch (err) {
     console.error(`[${runId}] Execution failed: ${err.message}`);
-    const terminalStatus = leaseFenced ? 'TIMED_OUT' : 'ERRORED';
+    if (isAttemptFenced()) {
+      console.warn(`[${runId}] Attempt was fenced; skipping postError/postComplete and terminal publication.`);
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    const finishedAtMs = Date.now();
+    const terminalResult = {
+      status: 'ERRORED',
+      executionRequest: capturedExecutionRequest || {},
+      plannedSteps: capturedSteps,
+      results: [],
+      healCount: 0,
+      errorMessage: err.message,
+      durationMs: finishedAtMs - startTime,
+      endTimeIso: new Date(finishedAtMs).toISOString(),
+    };
+
     try {
-      await generateAndPublishTerminalReports({
-        status: terminalStatus,
-        executionRequest: capturedExecutionRequest || {},
-        plannedSteps: capturedSteps,
-        results: [],
-        errorMessage: err.message,
-      });
+      await generateAndPublishTerminalReports(terminalResult);
     } catch (errReportErr) {
       logger.warn('Diagnostic report generation failed after execution crash; keeping execution outcome independent', {
         runId,
@@ -373,7 +398,7 @@ async function executeRun(claimData) {
     await callbackClient.postError(
       {
         runId,
-        error: err.message,
+        error: terminalResult.errorMessage,
         errorType: 'RUNNER_CRASH',
       },
       { attemptCount: run.attemptCount || 1 }
@@ -382,9 +407,9 @@ async function executeRun(claimData) {
     await callbackClient.postComplete(
       {
         runId,
-        status: 'FAILED',
-        durationMs: Date.now() - startTime,
-        errorMessage: err.message,
+        status: terminalResult.status,
+        durationMs: terminalResult.durationMs,
+        errorMessage: terminalResult.errorMessage,
       },
       { attemptCount: run.attemptCount || 1 }
     );
@@ -433,7 +458,7 @@ async function startWorkerLoop() {
         allowedCleanupRoots: [WORKER_REPORTS_BASE_DIR],
       });
 
-      const spoolBytes = getTotalRecoveryBytes(getDefaultSpoolDir());
+      const spoolBytes = getTotalRecoveryBytes(getDefaultSpoolDir(), WORKER_REPORTS_BASE_DIR);
       if (spoolBytes >= config.artifactPolicy.maxSpoolBytes) {
         logger.warn('Publication spool quota reached; applying backpressure before claiming new work', {
           spoolBytes,

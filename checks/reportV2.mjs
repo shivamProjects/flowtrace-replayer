@@ -502,7 +502,20 @@ try {
     assert.equal(spoolFiles.length, 1);
     const spoolRaw = fs.readFileSync(path.join(spoolRoot, spoolFiles[0]), 'utf8');
     assert.equal(spoolRaw.includes('ephemeral-jwt-secret-never-spool'), false, 'R38-B: spool must not persist executionToken');
-    assert.ok(getTotalRecoveryBytes(spoolRoot) >= fs.statSync(pPdf).size, 'R38-E: recovery byte counter includes payload bytes');
+    assert.ok(getTotalRecoveryBytes(spoolRoot, tmpDir) >= fs.statSync(pPdf).size, 'R38-E: recovery byte counter includes payload bytes');
+    // R38-E1: orphaned & deadletter directories are counted in recovery bytes unless marked active
+    const orphanDir = path.join(tmpDir, 'orphan-crash-dir');
+    fs.mkdirSync(orphanDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanDir, 'orphan.bin'), Buffer.alloc(4096, 1));
+    assert.ok(
+      getTotalRecoveryBytes(spoolRoot, tmpDir) >= fs.statSync(pPdf).size + 4096,
+      'R38-E1: orphaned dir counted in total recovery bytes',
+    );
+    assert.ok(
+      getTotalRecoveryBytes(spoolRoot, tmpDir, [orphanDir]) < getTotalRecoveryBytes(spoolRoot, tmpDir),
+      'R38-E1: active dir excluded from recovery bytes',
+    );
+    fs.rmSync(orphanDir, { recursive: true, force: true });
 
     // 10a-2. R38-A: Missing remote sha256 in production Control Plane response fails closed
     globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ artifact: { id: 'art-no-hash' } }) });

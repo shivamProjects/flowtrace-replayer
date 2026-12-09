@@ -77,6 +77,17 @@ class S3Helper {
       const contentType = options.contentType || this.getContentType(filePath);
       const uploadedAt = new Date().toISOString();
 
+      // Compute local SHA-256 before conditional upload if requested
+      const localSha256 = options.ifNoneMatch
+        ? await new Promise((resolve, reject) => {
+            const hash = crypto.createHash('sha256');
+            const rs = fs.createReadStream(filePath);
+            rs.on('data', (chunk) => hash.update(chunk));
+            rs.on('end', () => resolve(hash.digest('hex')));
+            rs.on('error', reject);
+          })
+        : null;
+
       // Upload to S3 using Upload class for better handling of large files
       const upload = new Upload({
         client: this.s3Client,
@@ -85,6 +96,7 @@ class S3Helper {
           Key: s3Key,
           Body: fileStream,
           ContentType: contentType,
+          ...(options.ifNoneMatch ? { IfNoneMatch: '*' } : {}),
           ...options.s3Params,
         },
       });
@@ -98,7 +110,27 @@ class S3Helper {
       });
 
       // Execute upload
-      const result = await upload.done();
+      let result;
+      let idempotentHit = false;
+      try {
+        result = await upload.done();
+      } catch (upErr) {
+        const isPreconditionFailed =
+          upErr?.$metadata?.httpStatusCode === 412 ||
+          upErr?.name === 'PreconditionFailed' ||
+          upErr?.Code === 'PreconditionFailed';
+        if (options.ifNoneMatch && isPreconditionFailed) {
+          const verify = await this.verifyObjectChecksum(s3Key, localSha256);
+          if (verify && verify.ok) {
+            result = { ETag: null, Location: null };
+            idempotentHit = true;
+          } else {
+            throw new Error(`Storage Conflict: Remote object "${s3Key}" already exists with a different SHA-256 checksum.`);
+          }
+        } else {
+          throw upErr;
+        }
+      }
 
       const s3Url = this.endpoint
         ? `${this.endpoint.replace(/\/+$/, '')}/${this.bucketName}/${s3Key}`
