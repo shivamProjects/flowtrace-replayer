@@ -117,6 +117,15 @@ function addBookmark(doc, title, destName = null, destY = null) {
   }
 }
 
+function measureSectionTitleHeight(doc, title, subtitle = null) {
+  let h = 16;
+  if (subtitle) {
+    doc.font(FONTS.regular).fontSize(8.5);
+    h += doc.heightOfString(subtitle, { width: PAGE.contentWidth }) + 6;
+  }
+  return h;
+}
+
 function drawSectionTitle(doc, title, subtitle = null, destName = null, destY = null) {
   if (destName) {
     try {
@@ -171,9 +180,33 @@ function drawKpiRow(doc, cards, y) {
 }
 
 /**
- * R29: Measured 2-column key-value grid that measures both label and value heights
- * so wrapped multiline URLs/IDs never overlap subsequent rows.
+ * R29 / R40: Measure 2-column key-value grid height before rendering so we can
+ * keep metadata blocks intact and avoid 1-row orphan trailing pages.
  */
+function measureKeyValueGridHeight(doc, pairs) {
+  const colW = PAGE.contentWidth / 2;
+  const textW = colW - 16;
+  let totalH = 0;
+
+  for (let i = 0; i < pairs.length; i += 2) {
+    const left = pairs[i];
+    const right = pairs[i + 1];
+
+    doc.font(FONTS.regular).fontSize(7.5);
+    const leftLabelH = left ? doc.heightOfString(String(left[0] ?? ''), { width: textW }) : 0;
+    const rightLabelH = right ? doc.heightOfString(String(right[0] ?? ''), { width: textW }) : 0;
+    const labelH = Math.max(9.5, Math.ceil(Math.max(leftLabelH, rightLabelH)));
+
+    doc.font(FONTS.bold).fontSize(8.5);
+    const leftValH = left ? doc.heightOfString(String(left[1] ?? '—'), { width: textW }) : 0;
+    const rightValH = right ? doc.heightOfString(String(right[1] ?? '—'), { width: textW }) : 0;
+    const valH = Math.max(11, Math.ceil(Math.max(leftValH, rightValH)));
+
+    totalH += Math.max(23, labelH + 2 + valH + 8);
+  }
+  return totalH;
+}
+
 function drawKeyValueGrid(doc, pairs, y) {
   const colW = PAGE.contentWidth / 2;
   const textW = colW - 16;
@@ -193,17 +226,17 @@ function drawKeyValueGrid(doc, pairs, y) {
     const rightValH = right ? doc.heightOfString(String(right[1] ?? '—'), { width: textW }) : 0;
     const valH = Math.max(11, Math.ceil(Math.max(leftValH, rightValH)));
 
-    const rowH = Math.max(26, labelH + 3 + valH + 10);
+    const rowH = Math.max(23, labelH + 2 + valH + 8);
     doc.y = cy;
     cy = ensurePageSpace(doc, rowH);
 
     if (left) {
       doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(String(left[0] ?? ''), PAGE.marginLeft, cy, { width: textW });
-      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(left[1] ?? '—'), PAGE.marginLeft, cy + labelH + 3, { width: textW });
+      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(left[1] ?? '—'), PAGE.marginLeft, cy + labelH + 2, { width: textW });
     }
     if (right) {
       doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(String(right[0] ?? ''), PAGE.marginLeft + colW, cy, { width: textW });
-      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(right[1] ?? '—'), PAGE.marginLeft + colW, cy + labelH + 3, { width: textW });
+      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(right[1] ?? '—'), PAGE.marginLeft + colW, cy + labelH + 2, { width: textW });
     }
     cy += rowH;
   }
@@ -253,23 +286,35 @@ function drawTable(doc, { columns, rows, keepShortTogether = true, continuationL
     return y + headerH;
   };
 
+  // R41: Keep header + first meaningful row (and phase header + first step) together
+  const firstBatchH = (() => {
+    if (rows.length === 0) return headerH + 20;
+    let h = headerH + measureRow(rows[0]);
+    if (rows[0].isGroupHeader && rows[1]) {
+      h += measureRow(rows[1]);
+    }
+    return h;
+  })();
+
   // R03: Keep short tables together so 1 final row never orphans onto the next page
   if (keepShortTogether && rows.length > 0 && rows.length <= 8) {
     const totalH = headerH + rows.reduce((acc, r) => acc + measureRow(r), 0);
     if (totalH <= maxY - PAGE.marginTop) {
       ensurePageSpace(doc, totalH + 6);
     } else {
-      ensurePageSpace(doc, headerH + 26);
+      ensurePageSpace(doc, firstBatchH + 4);
     }
   } else {
-    ensurePageSpace(doc, headerH + 26);
+    ensurePageSpace(doc, firstBatchH + 4);
   }
 
   let y = drawTableHeader(doc.y);
 
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const rowH = measureRow(row);
-    if (y + rowH > maxY) {
+    const nextStepH = row.isGroupHeader && rows[i + 1] ? measureRow(rows[i + 1]) : 0;
+    if (y + rowH + nextStepH > maxY) {
       y = addPage(doc);
       if (continuationLabel) {
         doc.font(FONTS.bold).fontSize(9.5).fillColor(COLORS.textSecondary).text(continuationLabel, PAGE.marginLeft, y);
@@ -363,9 +408,11 @@ module.exports = {
   addPage,
   ensurePageSpace,
   addBookmark,
+  measureSectionTitleHeight,
   drawSectionTitle,
   drawStatusPill,
   drawKpiRow,
+  measureKeyValueGridHeight,
   drawKeyValueGrid,
   drawTable,
 };

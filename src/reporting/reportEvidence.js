@@ -205,7 +205,12 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         }
         const evidenceId = `E-${String(evidenceSeq).padStart(3, '0')}`;
         evidenceSeq += 1;
-        const targetCrop = step.targetRect ? await createTargetDetailCrop(contained.path, step.targetRect) : null;
+        // R45: Target-area crop disabled by default until capture coordinate mapping is verified
+        const enableTargetCrop = profile?.enableTargetCrop === true;
+        const targetCrop =
+          enableTargetCrop && step.targetRect
+            ? await createTargetDetailCrop(contained.path, step.targetRect)
+            : null;
         group = {
           evidenceId,
           destName: `ev_${evidenceId}`,
@@ -244,13 +249,11 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
   const missingOrUnreadable = entries.filter((e) => e.missing);
   const stepToEvidence = new Map();
   for (const e of entries) {
-    if (e.evidenceId && e.destName) {
-      stepToEvidence.set(e.step.code, {
-        evidenceId: e.evidenceId,
-        destName: e.destName,
-        state: e.state,
-      });
-    }
+    stepToEvidence.set(e.step.code, {
+      evidenceId: e.evidenceId || null,
+      destName: e.destName || null,
+      state: e.state,
+    });
   }
 
   const distinctImages = uniqueGroups.length;
@@ -276,52 +279,66 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
   };
 }
 
+function computeEvidenceCardGeometry(item) {
+  const primaryStep =
+    item.associatedSteps?.find((s) => s.status === 'failed') ||
+    item.associatedSteps?.find((s) => s.healed) ||
+    item.step;
+
+  const isFailed = item.severity === 'FAILED' || primaryStep.status === 'failed';
+  const isHealed = item.severity === 'HEALED' || primaryStep.healed;
+  const associated = item.associatedSteps || [primaryStep];
+
+  // R42: Adaptive two-up height budget calculated from printable page area
+  const printableH = PAGE.height - PAGE.marginTop - PAGE.marginBottom;
+  const twoUpMaxImgH = Math.max(215, Math.min(272, Math.floor((printableH - 16) / 2) - 56));
+  const imgMaxW = item.targetCrop ? (PAGE.contentWidth - 32) * 0.56 : PAGE.contentWidth - 24;
+  const maxAllowedImgH = isFailed ? 320 : twoUpMaxImgH;
+  let scaledImgH = 0;
+  if (!item.missing && item.width && item.height) {
+    scaledImgH = Math.min(maxAllowedImgH, Math.round(imgMaxW * (item.height / item.width)));
+  }
+
+  let diagH = 0;
+  if (isFailed && (primaryStep.expected || primaryStep.actual || primaryStep.error)) {
+    diagH = 30;
+  }
+
+  const cardHeight = item.missing ? 62 : 28 + scaledImgH + 6 + diagH + 22;
+  return { primaryStep, isFailed, isHealed, associated, imgMaxW, scaledImgH, diagH, cardHeight };
+}
+
 /**
- * R28 / R32 / R36: Adaptive 2-per-page ordinary screenshot cards, compact shared
- * reference footer, optional target-area detail crop, and exact XYZ destinations.
+ * R28 / R32 / R41 / R42 / R44: Adaptive 2-per-page ordinary screenshot cards,
+ * keep-with-next section heading, compact shared reference footer + index, and exact XYZ destinations.
  */
 function renderEvidencePages(doc, manifest, model, sectionTracker = null) {
   const cards = [...manifest.uniqueImages, ...manifest.missingOrUnreadable];
   if (cards.length === 0) return;
 
-  layout.ensurePageSpace(doc, 140);
+  const evSubtitle = `${manifest.counts.distinctImages} distinct image(s) · ${manifest.counts.stepsWithEvidence} step record(s) with evidence (${manifest.counts.duplicateReferences} duplicate reference(s))`;
+  const titleH = layout.measureSectionTitleHeight(doc, 'Visual Execution Evidence', evSubtitle);
+  const firstGeom = computeEvidenceCardGeometry(cards[0]);
+
+  // R41: Reserve section heading + first card so heading never orphans at bottom of page
+  layout.ensurePageSpace(doc, titleH + firstGeom.cardHeight + 12);
   const sectionPage = doc.bufferedPageRange().count;
   const sectionY = doc.y;
   if (sectionTracker?.sections) sectionTracker.sections.set('section_evidence', { pageNum: sectionPage, y: sectionY });
   layout.addBookmark(doc, 'Visual Execution Evidence', 'section_evidence', sectionY);
-  layout.drawSectionTitle(
-    doc,
-    'Visual Execution Evidence',
-    `${manifest.counts.distinctImages} distinct image(s) · ${manifest.counts.stepsWithEvidence} step record(s) with evidence (${manifest.counts.duplicateReferences} duplicate reference(s))`,
-    'section_evidence',
-    sectionY,
-  );
+  layout.drawSectionTitle(doc, 'Visual Execution Evidence', evSubtitle, 'section_evidence', sectionY);
 
   for (const item of cards) {
-    const primaryStep =
-      item.associatedSteps?.find((s) => s.status === 'failed') ||
-      item.associatedSteps?.find((s) => s.healed) ||
-      item.step;
-
-    const isFailed = item.severity === 'FAILED' || primaryStep.status === 'failed';
-    const isHealed = item.severity === 'HEALED' || primaryStep.healed;
-    const associated = item.associatedSteps || [primaryStep];
-
-    const imgMaxW = item.targetCrop ? (PAGE.contentWidth - 32) * 0.56 : PAGE.contentWidth - 24;
-    const maxAllowedImgH = isFailed ? 320 : 215;
-    let scaledImgH = 0;
-    if (!item.missing && item.width && item.height) {
-      scaledImgH = Math.min(maxAllowedImgH, Math.round(imgMaxW * (item.height / item.width)));
-    }
-
-    let diagH = 0;
-    if (isFailed && (primaryStep.expected || primaryStep.actual || primaryStep.error)) {
-      diagH = 30;
-    }
-
-    const cardHeight = item.missing
-      ? 62
-      : 28 + scaledImgH + 6 + diagH + 22;
+    const {
+      primaryStep,
+      isFailed,
+      isHealed,
+      associated,
+      imgMaxW,
+      scaledImgH,
+      diagH,
+      cardHeight,
+    } = computeEvidenceCardGeometry(item);
 
     layout.ensurePageSpace(doc, cardHeight + 8);
     const startY = doc.y;
@@ -434,7 +451,7 @@ function renderEvidencePages(doc, manifest, model, sectionTracker = null) {
           .text('View associated steps', PAGE.marginLeft, footY, {
             width: PAGE.contentWidth,
             align: 'center',
-            goTo: 'section_step_details',
+            goTo: 'section_evidence_index',
             underline: true,
           });
       }
@@ -453,6 +470,101 @@ function renderEvidencePages(doc, manifest, model, sectionTracker = null) {
 
     doc.y = startY + cardHeight + 8;
   }
+
+  // R44: Compact Shared Evidence Associated-Step Index when duplicate references exist
+  const sharedGroups = manifest.uniqueImages.filter((g) => (g.associatedSteps?.length || 0) > 1);
+  if (sharedGroups.length > 0) {
+    renderSharedEvidenceIndex(doc, sharedGroups);
+  }
+}
+
+function renderSharedEvidenceIndex(doc, sharedGroups) {
+  const indexSub = `${sharedGroups.length} shared screenshot(s) · Click an Evidence ID or step number to jump`;
+  const titleH = layout.measureSectionTitleHeight(doc, 'Shared Evidence Reference Index', indexSub);
+  layout.ensurePageSpace(doc, titleH + 46);
+  const y0 = doc.y;
+  try {
+    doc.addNamedDestination('section_evidence_index', 'XYZ', PAGE.marginLeft, Math.max(0, y0 - 8), null);
+  } catch {
+    // Ignore duplicate
+  }
+  layout.drawSectionTitle(doc, 'Shared Evidence Reference Index', indexSub, 'section_evidence_index', y0);
+
+  const idColW = 68;
+  const countColW = 54;
+  const stepsColW = PAGE.contentWidth - idColW - countColW;
+  const maxY = PAGE.height - PAGE.marginBottom;
+
+  const drawIdxHeader = (y) => {
+    doc.rect(PAGE.marginLeft, y, PAGE.contentWidth, 18).fill(COLORS.surface);
+    doc.font(FONTS.bold).fontSize(7.5).fillColor(COLORS.textMuted);
+    doc.text('Evidence', PAGE.marginLeft + 6, y + 5, { width: idColW - 10 });
+    doc.text('Steps', PAGE.marginLeft + idColW + 4, y + 5, { width: countColW - 8, align: 'right' });
+    doc.text('Associated steps', PAGE.marginLeft + idColW + countColW + 8, y + 5, { width: stepsColW - 12 });
+    return y + 18;
+  };
+
+  let y = drawIdxHeader(doc.y);
+  for (const g of sharedGroups) {
+    const stepLinks = g.associatedSteps.map((s) => ({ code: s.code, destName: s.destName }));
+    const stepText = stepLinks.map((s) => s.code).join(', ');
+    doc.font(FONTS.regular).fontSize(8);
+    const textH = doc.heightOfString(stepText, { width: stepsColW - 14 });
+    const rowH = Math.max(20, Math.ceil(textH) + 8);
+    if (y + rowH > maxY) {
+      y = layout.addPage(doc);
+      y = drawIdxHeader(y);
+    }
+
+    doc
+      .font(FONTS.bold)
+      .fontSize(8)
+      .fillColor(COLORS.link)
+      .text(g.evidenceId, PAGE.marginLeft + 6, y + 4, {
+        width: idColW - 10,
+        goTo: g.destName,
+        underline: true,
+      });
+    doc
+      .font(FONTS.regular)
+      .fontSize(8)
+      .fillColor(COLORS.textMuted)
+      .text(String(stepLinks.length), PAGE.marginLeft + idColW + 4, y + 4, {
+        width: countColW - 8,
+        align: 'right',
+      });
+
+    // Render clickable step codes inline
+    const startX = PAGE.marginLeft + idColW + countColW + 8;
+    const maxLineX = PAGE.marginLeft + PAGE.contentWidth - 8;
+    let cx = startX;
+    let cy = y + 4;
+    doc.font(FONTS.regular).fontSize(8);
+    stepLinks.forEach((lnk, idx) => {
+      const suffix = idx < stepLinks.length - 1 ? ', ' : '';
+      const codeW = doc.widthOfString(lnk.code);
+      const sepW = suffix ? doc.widthOfString(suffix) : 0;
+      if (cx + codeW > maxLineX && cx > startX) {
+        cx = startX;
+        cy += 11;
+      }
+      doc.fillColor(COLORS.link).text(lnk.code, cx, cy, { goTo: lnk.destName, underline: true });
+      cx += codeW;
+      if (suffix) {
+        doc.fillColor(COLORS.textMuted).text(suffix, cx, cy);
+        cx += sepW;
+      }
+    });
+
+    doc
+      .moveTo(PAGE.marginLeft, y + rowH)
+      .lineTo(PAGE.marginLeft + PAGE.contentWidth, y + rowH)
+      .lineWidth(0.4)
+      .strokeColor(COLORS.surfaceAlt)
+      .stroke();
+    y += rowH;
+  }
+  doc.y = y + 8;
 }
 
 async function publishReportArtifacts({

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -42,7 +43,7 @@ assert.equal(sparseModel.run.triggerType, '—', 'R14: no fabricated Manual trig
 assert.equal(sparseModel.run.browser, '—', 'R14: no fabricated Chromium browser');
 assert.equal(sparseModel.run.protocolVersion, '—', 'R14: no fabricated Protocol 2.0');
 assert.equal(sparseModel.metrics.plannedSteps, 3);
-assert.equal(sparseModel.metrics.executedSteps, 2, 'R06: unexecuted excluded from executedSteps');
+assert.equal(sparseModel.metrics.executedSteps, 1, 'R37-A: unknown and unexecuted excluded from executedSteps');
 assert.equal(sparseModel.metrics.unexecutedCount, 1);
 assert.equal(sparseModel.slowestSteps.length, 1, 'R09: unexecuted excluded from slowestSteps');
 pass('reportV2/R06-R14-accuracy-and-no-fabricated-defaults');
@@ -236,6 +237,123 @@ try {
   assert.ok(genMs < 15000, `Performance: 180-step PDF generated in ${genMs}ms`);
   console.log(`info  180-step R3 PDF: ${outR3.pageCount} pages, ${genMs}ms, RSS ${rssMb}MB, ${gotoMatches.size} verified /GoTo links`);
   pass('reportV2/R29-R30-R32-R37-destinations-counts-reconciliation-and-perf');
+
+  // 7. R37-A Stable stepId reconciliation & duplicate stepIndex handling
+  const idReconciled = buildReportModel({
+    executionId: 'exec-r37a',
+    runId: 'run-r37a',
+    status: 'FAILED',
+    plannedSteps: [
+      { stepId: 'st-a', stepIndex: 0, action: 'click', description: 'Step A', status: 'passed' },
+      { stepId: 'st-b', stepIndex: 1, action: 'click', description: 'Step B', status: 'passed' },
+    ],
+    results: [
+      { stepId: 'st-a', stepIndex: 0, status: 'passed', durationMs: 100 },
+      { stepId: 'st-a', stepIndex: 0, status: 'failed', durationMs: 150, error: 'Retry failed' },
+    ],
+  });
+  assert.equal(idReconciled.steps[1].status, 'unexecuted', 'R37-A: stale planned status must not count as executed');
+  assert.equal(idReconciled.metrics.executedSteps, 1);
+  pass('reportV2/R37-A-stable-id-and-stale-planned-status');
+
+  // 8. R39 Generated-PDF text extraction across all 3 profiles (Compact, Standard, Audit)
+  //    + R43/R44/R45/R46/R47 assertions
+  function extractPdfText(pdfBuffer) {
+    const raw = pdfBuffer.toString('latin1');
+    const chunks = [raw];
+    const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let m;
+    while ((m = streamRe.exec(raw)) !== null) {
+      const buf = Buffer.from(m[1], 'latin1');
+      try {
+        chunks.push(zlib.inflateSync(buf).toString('latin1'));
+      } catch {
+        // Non-compressed stream
+      }
+    }
+    const combined = chunks.join('\n');
+    const decodedHex = [];
+    for (const hm of combined.matchAll(/<([0-9A-Fa-f]{4,})>\s*Tj/g)) {
+      const hex = hm[1];
+      let out = '';
+      for (let i = 0; i < hex.length; i += 2) {
+        out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+      }
+      decodedHex.push(out);
+    }
+    for (const tjm of combined.matchAll(/\[([\s\S]*?)\]\s*TJ/g)) {
+      let line = '';
+      for (const part of tjm[1].matchAll(/\(([^)\\]*(?:\\.[^)\\]*)*)\)|<([0-9A-Fa-f]+)>/g)) {
+        if (part[1] !== undefined) {
+          line += part[1].replace(/\\([()\\])/g, '$1');
+        } else if (part[2] !== undefined) {
+          for (let i = 0; i < part[2].length; i += 2) {
+            line += String.fromCharCode(parseInt(part[2].slice(i, i + 2), 16));
+          }
+        }
+      }
+      if (line) decodedHex.push(line);
+    }
+    return combined + '\n' + decodedHex.join('\n');
+  }
+
+  const secretA = 'UltraSecretFusionPass99';
+  const secretB = 'InputTypeSecretValue42';
+  const secretC = 'BearerSecretTokenValue88';
+  for (const profileName of ['compact', 'standard', 'audit']) {
+    const execId = `exec-r39-${profileName}`;
+    const pShotDir = path.join(tmpDir, execId);
+    fs.mkdirSync(pShotDir, { recursive: true });
+    for (let i = 0; i < 4; i++) {
+      fs.writeFileSync(path.join(pShotDir, `s${i}.png`), Buffer.concat([pngStub, Buffer.from([i])]));
+    }
+    const genP = new ReportGenerator(execId, `run-r39-${profileName}`, 'SEC-01', tmpDir);
+    const outP = await genP.generateV2PDFReport({
+      executionId: `exec-r39-${profileName}`,
+      runId: `run-r39-${profileName}`,
+      scriptCode: 'SEC-01',
+      scriptName: `Secret Redaction Check (${profileName})`,
+      status: 'FAILED',
+      environmentUrl: `https://erp.example.com/app?token=${secretC}`,
+      outputs: { apiToken: secretC, invoiceId: 'INV-100' },
+      scriptParameters: [{ key: 'erpPassword', value: secretA }],
+      auditTrail: [{ timestamp: '2026-12-09T12:00:00Z', username: 'qa', action: 'Executed run' }],
+      results: Array.from({ length: 18 }, (_, i) => ({
+        stepIndex: i,
+        action: 'fill',
+        description: i === 2 ? 'Procurement step 3' : `Step ${i + 1}`,
+        inputType: i === 3 ? 'password' : 'text',
+        value: i === 2 ? secretA : i === 3 ? secretB : `val-${i}`,
+        status: i === 4 ? 'failed' : 'passed',
+        error: i === 4 ? `Failed with Bearer ${secretC}` : undefined,
+        originalLocator: i === 4 ? `input[name="password"][value="${secretA}"]` : undefined,
+        targetRect: i === 0 ? { x: 10, y: 10, width: 30, height: 20 } : undefined,
+        durationMs: 200,
+        screenshotFile: `s${i % 4}.png`,
+      })),
+    }, { profile: profileName });
+
+    const extracted = extractPdfText(fs.readFileSync(outP.pdfPath));
+    assert.equal(extracted.includes(secretA), false, `R39 (${profileName}): secretA must not appear in PDF`);
+    assert.equal(extracted.includes(secretB), false, `R39 (${profileName}): secretB must not appear in PDF`);
+    assert.equal(extracted.includes(secretC), false, `R39 (${profileName}): secretC must not appear in PDF`);
+    assert.equal(outP.manifest.uniqueImages.every((u) => !u.targetCrop), true, 'R45: target crop disabled by default');
+
+    const rawP = fs.readFileSync(outP.pdfPath).toString('latin1');
+    const destP = new Set([...rawP.matchAll(/\(([a-zA-Z0-9_-]+)\)\s+\[\d+\s+\d+\s+R\s+\/XYZ/g)].map((m) => m[1]));
+    const gotoP = new Set([...rawP.matchAll(/\/S\s+\/GoTo\s+\/D\s+\(([^)]+)\)/g)].map((m) => m[1]));
+    for (const t of gotoP) {
+      assert.ok(destP.has(t), `R32/R43 (${profileName}): /GoTo target "${t}" exists in /Dests`);
+    }
+    if (profileName === 'compact') {
+      assert.ok(extracted.includes('EXCLUDED'), 'R46: Compact profile labels excluded evidence explicitly');
+    }
+    if (profileName === 'audit') {
+      assert.ok(destP.has('section_evidence_index'), 'R44: Shared evidence reference index exists');
+      assert.ok(extracted.includes('SHA-256'), 'R47: Audit profile includes computed evidence hash manifest');
+    }
+  }
+  pass('reportV2/R39-R43-R44-R45-R46-R47-pdf-extraction-and-profiles');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
