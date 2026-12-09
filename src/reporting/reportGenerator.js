@@ -2079,6 +2079,104 @@ class ReportGenerator {
 
 
 
+  /**
+   * FlowTrace PDF Report V2 — 6-file modular architecture prototype & generator.
+   * Does not mutate process-wide environment variables.
+   */
+  async generateV2PDFReport(executionData, options = {}) {
+    const { resolveProfile, PAGE } = require("./reportConfig");
+    const { buildReportModel } = require("./reportModel");
+    const layout = require("./reportLayout");
+    const sections = require("./reportSections");
+    const { prepareEvidenceManifest, renderEvidencePages } = require("./reportEvidence");
+
+    const profile = resolveProfile(options.profile);
+    const model = buildReportModel(executionData, { profile: profile.name });
+    await this.createReportDirectory();
+
+    const timestamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace(/\..+/, "")
+      .replace("T", "");
+    const runId = this.runId || executionData.runId || "UNKNOWN";
+    const scriptCode = this.scriptCode || executionData.scriptCode || "UNKNOWN";
+    const fileName = `${runId}-${this.executionId}-${scriptCode}-v2-${timestamp}.pdf`;
+    const pdfPath = options.outputPath || path.join(this.executionReportDir, fileName);
+
+    const manifest = await prepareEvidenceManifest(model, this.screenshotsDir, profile);
+
+    return new Promise((resolve, reject) => {
+      try {
+        const doc = new PDFDocument({
+          size: PAGE.size,
+          margin: 0,
+          bufferPages: true,
+          info: {
+            Title: `FlowTrace Report — ${model.run.flowName}`,
+            Author: "FlowTrace Automation Workbench",
+            Subject: `Run ${model.run.runId} (${model.run.status})`,
+          },
+        });
+        const stream = fs.createWriteStream(pdfPath);
+        doc.pipe(stream);
+
+        const logoPath = PRODUCT_LOGO || null;
+
+        // 1. Executive summary (always Page 1)
+        sections.renderExecutiveSummary(doc, model, logoPath);
+
+        // 2. Failure analysis immediately after Executive Summary for failed/errored runs
+        if (model.run.status !== "PASSED") {
+          sections.renderFailureAnalysis(doc, model, logoPath);
+        }
+
+        // 3. Execution analysis (phase timings, notable events, slowest steps)
+        if (profile.includeAnalysis) {
+          sections.renderExecutionAnalysis(doc, model, logoPath);
+        }
+
+        // 4. AI self-healing evidence
+        if (model.healedSteps.length > 0) {
+          sections.renderHealingSummary(doc, model, logoPath);
+        }
+
+        // 5. Complete step execution timeline with clickable Evidence links
+        sections.renderStepTimeline(doc, model, manifest, logoPath);
+
+        // 6. Visual screenshot evidence appendix (2-up or full-page for failures/heals)
+        renderEvidencePages(doc, manifest, model, logoPath);
+
+        // 7. Execution parameters, audit trail, technical metadata & integrity
+        sections.renderExecutionParameters(doc, model, profile, logoPath);
+        sections.renderAuditAndIntegrity(doc, model, manifest, profile, logoPath);
+
+        // Stamp page footers across all pages
+        const pageRange = doc.bufferedPageRange();
+        for (let p = 0; p < pageRange.count; p++) {
+          doc.switchToPage(pageRange.start + p);
+          layout.drawFooter(doc, p + 1, pageRange.count, model.run.runId);
+        }
+
+        doc.flushPages();
+        doc.end();
+
+        stream.on("finish", () => {
+          const stat = fs.statSync(pdfPath);
+          resolve({
+            pdfPath,
+            sizeBytes: stat.size,
+            pageCount: pageRange.count,
+            profile: profile.name,
+            model,
+          });
+        });
+        stream.on("error", reject);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
 }
 
 module.exports = ReportGenerator;
