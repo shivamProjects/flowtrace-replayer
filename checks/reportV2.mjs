@@ -14,6 +14,7 @@ const {
   flushPublicationSpool,
   pruneExpiredDevArtifacts,
   writeAttemptMarker,
+  getTotalRecoveryBytes,
   EVIDENCE_STATES,
 } = require('../src/reporting/reportEvidence');
 const ReportGenerator = require('../src/reporting/reportGenerator');
@@ -467,9 +468,12 @@ try {
       mockS3Keys.push(key);
       return { key, bucket: 'flowtrace-test', etag: '"abc123"' };
     },
+    async verifyObjectChecksum(_key, expectedSha256) {
+      return { ok: true, remoteSha256: expectedSha256, bytes: 100 };
+    },
   };
 
-  // 10a. Partial failure (R2 upload succeeds, Control Plane registration fails) -> retains local dir & spools
+  // 10a. Partial failure (R2 upload succeeds, Control Plane registration fails) -> retains local dir & spools without token
   const origFetch = globalThis.fetch;
   try {
     globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => null });
@@ -479,7 +483,7 @@ try {
       runId: 'run-pub-1',
       attemptId: 2,
       orgId: 'org-9',
-      executionToken: 'tok',
+      executionToken: 'ephemeral-jwt-secret-never-spool',
       controlPlaneUrl: 'http://127.0.0.1:1',
       uploadTarget: 's3',
       artifactPolicy: prodPolicy,
@@ -493,8 +497,36 @@ try {
     assert.ok(mockS3Keys.includes('org-9/run-pub-1/report/attempts/2/execution-report.pdf'));
     assert.ok(mockS3Keys.includes('org-9/run-pub-1/report/attempts/2/execution-details.json'));
 
-    // 10b. Development mode + both succeed -> retains local directory
-    globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ artifact: { id: 'art-1' } }) });
+    // R38-B: Spool file must NEVER persist executionToken in plaintext
+    const spoolFiles = fs.readdirSync(spoolRoot).filter((f) => f.endsWith('.json'));
+    assert.equal(spoolFiles.length, 1);
+    const spoolRaw = fs.readFileSync(path.join(spoolRoot, spoolFiles[0]), 'utf8');
+    assert.equal(spoolRaw.includes('ephemeral-jwt-secret-never-spool'), false, 'R38-B: spool must not persist executionToken');
+    assert.ok(getTotalRecoveryBytes(spoolRoot) >= fs.statSync(pPdf).size, 'R38-E: recovery byte counter includes payload bytes');
+
+    // 10a-2. R38-A: Missing remote sha256 in production Control Plane response fails closed
+    globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ artifact: { id: 'art-no-hash' } }) });
+    const missingHashPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(missingHashPub.cleanedUp, false, 'R38-A: missing remote sha256 fails closed in production');
+
+    // 10b. Development mode + both succeed with sha256 -> retains local directory
+    globalThis.fetch = async (_url, opts) => {
+      const parsed = JSON.parse(opts.body);
+      assert.equal(opts.headers['x-attempt-count'], '2', 'R38-C: x-attempt-count header sent');
+      return { ok: true, status: 201, json: async () => ({ artifact: { id: 'art-1', sha256: parsed.sha256 } }) };
+    };
     const devPub = await publishReportArtifacts({
       pdfPath: pPdf,
       jsonPath: pJson,
@@ -512,14 +544,15 @@ try {
     assert.equal(devPub.cleanedUp, false, 'R38: development mode retains local artifacts');
     assert.equal(fs.existsSync(pubRoot), true);
 
-    // 10b-2. Spool recovery flushes pending entry and cleans up when Control Plane recovers
+    // 10b-2. Spool recovery flushes pending entry using workerApiKey (no stored token)
     const flushRes = await flushPublicationSpool({
       spoolDir: spoolRoot,
       artifactPolicy: { ...prodPolicy, cleanupAfterPublication: false },
+      workerApiKey: 'ft_live_worker_recovery_key',
       s3Helper: mockS3,
       forceRetryNow: true,
     });
-    assert.equal(flushRes.flushed, 1, 'R38-03: spool recovery flushes spooled publication');
+    assert.equal(flushRes.flushed, 1, 'R38-03/R38-B: spool recovery flushes spooled publication with workerApiKey');
 
     // 10c. Fenced mid-flight -> aborts without cleanup
     let calls = 0;

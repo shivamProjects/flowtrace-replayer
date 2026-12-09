@@ -96,9 +96,15 @@ class CallbackClient {
         this.lastStatus = res.status;
 
         if (res.status === 409) {
-          // Explicit cancellation signal
-          this.cancelled = true;
-          this.log(`[callback] ${suffix} -> HTTP 409 (Run Cancelled)`);
+          const errBody = await res.json().catch(() => null);
+          const errCode = String(errBody?.error?.code || '').toUpperCase();
+          if (errCode.includes('FENC') || errCode.includes('SUPERSED')) {
+            this.fenced = true;
+            this.log(`[callback] ${suffix} -> HTTP 409 (Fencing Conflict)`);
+          } else {
+            this.cancelled = true;
+            this.log(`[callback] ${suffix} -> HTTP 409 (Run Cancelled)`);
+          }
           return false;
         }
 

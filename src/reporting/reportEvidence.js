@@ -694,8 +694,18 @@ function renderSharedEvidenceIndex(doc, sharedGroups, sectionTracker = null) {
   doc.y = y + 8;
 }
 
+function getDefaultStateRoot() {
+  return process.env.FLOWTRACE_STATE_DIR
+    ? path.resolve(process.env.FLOWTRACE_STATE_DIR)
+    : path.join(os.homedir(), '.flowtrace');
+}
+
 function getDefaultSpoolDir() {
-  return path.join(os.homedir(), '.flowtrace', 'publication-spool');
+  return path.join(getDefaultStateRoot(), 'publication-spool');
+}
+
+function getDefaultWorkerReportsDir() {
+  return path.join(getDefaultStateRoot(), 'worker-reports');
 }
 
 function getDirSizeBytes(dirPath) {
@@ -711,6 +721,35 @@ function getDirSizeBytes(dirPath) {
       } catch {
         // Ignore transient stat race
       }
+    }
+  }
+  return total;
+}
+
+function getTotalRecoveryBytes(spoolDir) {
+  const targetSpoolDir = spoolDir || getDefaultSpoolDir();
+  if (!fs.existsSync(targetSpoolDir)) return 0;
+  let total = getDirSizeBytes(targetSpoolDir);
+  const countedDirs = new Set();
+  for (const file of fs.readdirSync(targetSpoolDir)) {
+    if (!file.endsWith('.json') || file.endsWith('.deadletter.json')) continue;
+    try {
+      const entry = JSON.parse(fs.readFileSync(path.join(targetSpoolDir, file), 'utf8'));
+      if (entry.cleanupDir) {
+        const resolved = path.resolve(entry.cleanupDir);
+        if (!countedDirs.has(resolved) && fs.existsSync(resolved)) {
+          countedDirs.add(resolved);
+          total += getDirSizeBytes(resolved);
+        }
+      } else {
+        for (const p of [entry.pdfPath, entry.jsonPath]) {
+          if (p && fs.existsSync(p)) {
+            total += fs.statSync(p).size;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed entry
     }
   }
   return total;
@@ -733,7 +772,7 @@ function writeAttemptMarker(dirPath, { runId, attemptId, orgId }) {
   });
 }
 
-function isSafeAttemptCleanupDir(dirPath, expectedAttemptId = null) {
+function isSafeAttemptCleanupDir(dirPath, expectedIdentity = null) {
   if (!dirPath) return false;
   const resolved = path.resolve(dirPath);
   const parsed = path.parse(resolved);
@@ -742,32 +781,72 @@ function isSafeAttemptCleanupDir(dirPath, expectedAttemptId = null) {
   if (!base || base === 'src' || base === 'flowtrace' || base === 'flowtrace-replayer' || base === 'recordings') {
     return false;
   }
-  if (expectedAttemptId != null) {
+
+  if (expectedIdentity && typeof expectedIdentity === 'object') {
+    if (Array.isArray(expectedIdentity.allowedRoots) && expectedIdentity.allowedRoots.length > 0) {
+      const inAllowedRoot = expectedIdentity.allowedRoots.some((root) => {
+        const resRoot = path.resolve(root);
+        return resolved.startsWith(resRoot + path.sep);
+      });
+      if (!inAllowedRoot) return false;
+    }
+
     const markerPath = path.join(resolved, '.flowtrace-attempt.json');
-    if (fs.existsSync(markerPath)) {
-      try {
-        const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-        if (String(marker.attemptId) !== String(expectedAttemptId)) {
-          return false;
-        }
-      } catch {
+    if (!fs.existsSync(markerPath)) {
+      return false;
+    }
+    try {
+      const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+      if (
+        expectedIdentity.orgId != null &&
+        String(marker.orgId) !== String(expectedIdentity.orgId)
+      ) {
         return false;
       }
+      if (
+        expectedIdentity.runId != null &&
+        String(marker.runId) !== String(expectedIdentity.runId)
+      ) {
+        return false;
+      }
+      if (
+        expectedIdentity.attemptId != null &&
+        String(marker.attemptId) !== String(expectedIdentity.attemptId)
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
     }
   }
   return true;
 }
 
-function pruneExpiredDevArtifacts(baseDir, maxAgeHours = 72) {
+function pruneExpiredDevArtifacts(baseDir, maxAgeHours = 72, options = {}) {
   if (!baseDir || !fs.existsSync(baseDir)) {
     return { prunedCount: 0, freedBytes: 0 };
   }
+  const protectedDirs = new Set(
+    (options.activeCleanupDirs || []).map((d) => path.resolve(d)),
+  );
+  const targetSpoolDir = options.spoolDir || getDefaultSpoolDir();
+  if (fs.existsSync(targetSpoolDir)) {
+    for (const file of fs.readdirSync(targetSpoolDir)) {
+      if (!file.endsWith('.json') || file.endsWith('.deadletter.json')) continue;
+      try {
+        const entry = JSON.parse(fs.readFileSync(path.join(targetSpoolDir, file), 'utf8'));
+        if (entry.cleanupDir) protectedDirs.add(path.resolve(entry.cleanupDir));
+      } catch {}
+    }
+  }
+
   const cutoffMs = Date.now() - Math.max(1, Number(maxAgeHours) || 72) * 3600 * 1000;
   let prunedCount = 0;
   let freedBytes = 0;
   for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const dirPath = path.join(baseDir, entry.name);
+    if (protectedDirs.has(path.resolve(dirPath))) continue;
     if (!isSafeAttemptCleanupDir(dirPath)) continue;
     try {
       const stat = fs.statSync(dirPath);
@@ -790,11 +869,12 @@ async function uploadSingleArtifact({
   runId,
   attemptId,
   orgId,
-  executionToken,
+  authToken,
   controlPlaneUrl,
   uploadTarget,
   s3Helper,
   checkFenced = null,
+  requireRemoteChecksum = true,
 }) {
   const bytes = fs.readFileSync(filePath);
   const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
@@ -812,6 +892,7 @@ async function uploadSingleArtifact({
     registration: null,
     published: false,
     fenced: false,
+    terminalAuthError: false,
   };
 
   if (typeof checkFenced === 'function' && checkFenced()) {
@@ -820,6 +901,10 @@ async function uploadSingleArtifact({
   }
 
   let ok = true;
+  const authHeaders = {
+    ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+    'x-attempt-count': String(attemptId || 1),
+  };
 
   if (uploadTarget === 'control-plane' || uploadTarget === 'both') {
     try {
@@ -828,11 +913,23 @@ async function uploadSingleArtifact({
       form.append('file', new Blob([bytes], { type: contentType }), filename);
       const res = await fetch(`${controlPlaneUrl}/api/v1/runs/${runId}/artifacts`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${executionToken}` },
+        headers: authHeaders,
         body: form,
       });
+      if (res.status === 409) {
+        const errBody = await res.json().catch(() => null);
+        const code = String(errBody?.error?.code || '');
+        if (code === 'FENCING_CONFLICT') {
+          out.fenced = true;
+          out.terminalAuthError = true;
+        }
+      } else if (res.status === 403 || res.status === 404) {
+        out.terminalAuthError = true;
+      }
       const body = res.ok ? await res.json().catch(() => null) : null;
-      const checksumMatch = !body?.artifact?.sha256 || String(body.artifact.sha256).toLowerCase() === sha256;
+      const checksumMatch = requireRemoteChecksum
+        ? Boolean(body?.artifact?.sha256) && String(body.artifact.sha256).toLowerCase() === sha256
+        : !body?.artifact?.sha256 || String(body.artifact.sha256).toLowerCase() === sha256;
       out.controlPlane = {
         ok: res.ok && Boolean(body?.artifact?.id) && checksumMatch,
         status: res.status,
@@ -859,12 +956,15 @@ async function uploadSingleArtifact({
         contentType,
         skipFolderPrefix: true,
       });
-      let checksumOk = Boolean(up && (up.etag || up.key));
+      const uploadAccepted = Boolean(up && (up.etag || up.key));
+      let checksumOk = false;
       let remoteSha256 = null;
-      if (checksumOk && typeof s3.verifyObjectChecksum === 'function') {
+      if (uploadAccepted && typeof s3.verifyObjectChecksum === 'function') {
         const verify = await s3.verifyObjectChecksum(up?.key || storageKey, sha256);
         checksumOk = Boolean(verify && verify.ok);
         remoteSha256 = verify?.remoteSha256 || null;
+      } else if (uploadAccepted && !requireRemoteChecksum) {
+        checksumOk = true;
       }
       out.s3 = {
         ok: checksumOk,
@@ -891,7 +991,7 @@ async function uploadSingleArtifact({
         const regRes = await fetch(`${controlPlaneUrl}/api/v1/runs/${runId}/artifacts`, {
           method: 'POST',
           headers: {
-            authorization: `Bearer ${executionToken}`,
+            ...authHeaders,
             'content-type': 'application/json',
           },
           body: JSON.stringify({
@@ -903,9 +1003,19 @@ async function uploadSingleArtifact({
             sha256,
           }),
         });
+        if (regRes.status === 409) {
+          const errBody = await regRes.json().catch(() => null);
+          if (errBody?.error?.code === 'FENCING_CONFLICT') {
+            out.fenced = true;
+            out.terminalAuthError = true;
+          }
+        } else if (regRes.status === 403 || regRes.status === 404) {
+          out.terminalAuthError = true;
+        }
         const regBody = regRes.ok ? await regRes.json().catch(() => null) : null;
-        const checksumMatch =
-          !regBody?.artifact?.sha256 || String(regBody.artifact.sha256).toLowerCase() === sha256;
+        const checksumMatch = requireRemoteChecksum
+          ? Boolean(regBody?.artifact?.sha256) && String(regBody.artifact.sha256).toLowerCase() === sha256
+          : !regBody?.artifact?.sha256 || String(regBody.artifact.sha256).toLowerCase() === sha256;
         out.registration = {
           ok: regRes.ok && Boolean(regBody?.artifact?.id) && checksumMatch,
           status: regRes.status,
@@ -920,7 +1030,7 @@ async function uploadSingleArtifact({
     }
   }
 
-  out.published = ok;
+  out.published = ok && !out.fenced;
   return out;
 }
 
@@ -930,11 +1040,13 @@ async function publishReportArtifacts({
   runId,
   attemptId = 1,
   orgId = 'default',
-  executionToken,
+  executionToken = null,
+  workerApiKey = null,
   controlPlaneUrl,
   uploadTarget = 'control-plane',
   artifactPolicy = null,
   cleanupDir = null,
+  allowedCleanupRoots = null,
   spoolDir = null,
   isFenced = false,
   checkFenced = null,
@@ -946,6 +1058,10 @@ async function publishReportArtifacts({
     throw new Error(`Unsupported uploadTarget "${uploadTarget}". Expected control-plane | s3 | both.`);
   }
   const effectiveMode = artifactPolicy?.mode || 'production';
+  const requireRemoteChecksum = effectiveMode === 'production';
+  const shouldCleanup = artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true;
+  const authToken = executionToken || workerApiKey || process.env.FLOWTRACE_WORKER_API_KEY || null;
+
   if ((uploadTarget === 's3' || uploadTarget === 'both') && effectiveMode === 'production' && (!orgId || orgId === 'default')) {
     throw new Error('Explicit orgId is required for production S3/R2 report publication.');
   }
@@ -982,11 +1098,12 @@ async function publishReportArtifacts({
         runId,
         attemptId,
         orgId,
-        executionToken,
+        authToken,
         controlPlaneUrl,
         uploadTarget,
         s3Helper,
         checkFenced: fencedNow,
+        requireRemoteChecksum,
       })
     : null;
 
@@ -1009,11 +1126,12 @@ async function publishReportArtifacts({
         runId,
         attemptId,
         orgId,
-        executionToken,
+        authToken,
         controlPlaneUrl,
         uploadTarget,
         s3Helper,
         checkFenced: fencedNow,
+        requireRemoteChecksum,
       })
     : null;
 
@@ -1031,35 +1149,45 @@ async function publishReportArtifacts({
   const pdfOk = !pdfPath || Boolean(pdfResult?.published);
   const jsonOk = requireBothReports ? Boolean(jsonResult?.published) : (!jsonResult || Boolean(jsonResult.published));
   const allSucceeded = pdfOk && jsonOk;
-  const shouldCleanup = artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true;
   let cleanedUp = false;
   let spooled = false;
   let spoolQuotaExceeded = false;
 
-  if (allSucceeded && shouldCleanup && isSafeAttemptCleanupDir(cleanupDir, attemptId) && fs.existsSync(cleanupDir)) {
+  const identity = { orgId, runId, attemptId, allowedRoots: allowedCleanupRoots };
+
+  if (allSucceeded && shouldCleanup && isSafeAttemptCleanupDir(cleanupDir, identity) && fs.existsSync(cleanupDir)) {
     fs.rmSync(cleanupDir, { recursive: true, force: true });
     cleanedUp = true;
-  } else if (!allSucceeded) {
+  } else if (!allSucceeded && !pdfResult?.terminalAuthError && !jsonResult?.terminalAuthError) {
     const targetSpoolDir = spoolDir || getDefaultSpoolDir();
     try {
       const maxSpoolBytes = artifactPolicy?.maxSpoolBytes || 256 * 1024 * 1024;
-      if (getDirSizeBytes(targetSpoolDir) >= maxSpoolBytes) {
+      const incomingBytes = (cleanupDir && fs.existsSync(cleanupDir))
+        ? getDirSizeBytes(cleanupDir)
+        : ((pdfPath && fs.existsSync(pdfPath) ? fs.statSync(pdfPath).size : 0) +
+           (jsonPath && fs.existsSync(jsonPath) ? fs.statSync(jsonPath).size : 0));
+      if (getTotalRecoveryBytes(targetSpoolDir) + incomingBytes > maxSpoolBytes) {
         spoolQuotaExceeded = true;
       } else {
+        const safeOrg = String(orgId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeRun = String(runId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeAttempt = String(attemptId || 1).replace(/[^a-zA-Z0-9_-]/g, '_');
         const spoolFile = path.join(
           targetSpoolDir,
-          `${String(runId).replace(/[^a-zA-Z0-9_-]/g, '_')}-attempt-${attemptId}.json`,
+          `${safeOrg}__${safeRun}__attempt-${safeAttempt}.json`,
         );
+        // R38-B: NEVER persist executionToken or any credential in spool files
         atomicWriteJson(spoolFile, {
           runId,
           attemptId,
           orgId,
           uploadTarget,
-          executionToken,
           controlPlaneUrl,
           pdfPath: pdfOk ? null : pdfPath,
           jsonPath: jsonOk ? null : jsonPath,
           cleanupDir,
+          retentionMode: effectiveMode,
+          cleanupAfterPublication: shouldCleanup,
           retryCount: 0,
           nextRetryAt: new Date(Date.now() + 2000).toISOString(),
           createdAt: new Date().toISOString(),
@@ -1089,6 +1217,8 @@ async function publishReportArtifacts({
 async function flushPublicationSpool({
   spoolDir = null,
   artifactPolicy = null,
+  workerApiKey = null,
+  allowedCleanupRoots = null,
   s3Helper = null,
   checkFenced = null,
   forceRetryNow = false,
@@ -1100,11 +1230,11 @@ async function flushPublicationSpool({
   const files = fs
     .readdirSync(targetSpoolDir)
     .filter((f) => f.endsWith('.json') && !f.endsWith('.deadletter.json'));
-  const shouldCleanup = artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true;
   let processed = 0;
   let flushed = 0;
   let deferred = 0;
   let deadLettered = 0;
+  const recoveryToken = workerApiKey || process.env.FLOWTRACE_WORKER_API_KEY || null;
 
   for (const file of files) {
     if (typeof checkFenced === 'function' && checkFenced()) break;
@@ -1134,16 +1264,25 @@ async function flushPublicationSpool({
       continue;
     }
 
+    const effectivePolicy = {
+      ...(artifactPolicy || {}),
+      mode: entry.retentionMode || artifactPolicy?.mode || 'production',
+      cleanupAfterPublication:
+        entry.cleanupAfterPublication !== undefined
+          ? Boolean(entry.cleanupAfterPublication)
+          : (artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true),
+    };
+
     const res = await publishReportArtifacts({
       pdfPath: entry.pdfPath || null,
       jsonPath: entry.jsonPath || null,
       runId: entry.runId,
       attemptId: entry.attemptId,
       orgId: entry.orgId,
-      executionToken: entry.executionToken,
+      workerApiKey: recoveryToken,
       controlPlaneUrl: entry.controlPlaneUrl,
       uploadTarget: entry.uploadTarget || 'control-plane',
-      artifactPolicy: { ...(artifactPolicy || {}), cleanupAfterPublication: false },
+      artifactPolicy: { ...effectivePolicy, cleanupAfterPublication: false },
       cleanupDir: null,
       spoolDir: null,
       requireBothReports: false,
@@ -1151,10 +1290,31 @@ async function flushPublicationSpool({
       checkFenced,
     });
 
+    const identity = {
+      orgId: entry.orgId,
+      runId: entry.runId,
+      attemptId: entry.attemptId,
+      allowedRoots: allowedCleanupRoots,
+    };
+
+    if (res.fenced || res.pdf?.terminalAuthError || res.json?.terminalAuthError) {
+      atomicWriteJson(`${fullPath}.deadletter.json`, {
+        ...entry,
+        reason: res.fenced ? 'Attempt fenced/superseded' : 'Terminal authorization rejection',
+        deadLetteredAt: new Date().toISOString(),
+      });
+      if (effectivePolicy.cleanupAfterPublication && isSafeAttemptCleanupDir(entry.cleanupDir, identity) && fs.existsSync(entry.cleanupDir)) {
+        fs.rmSync(entry.cleanupDir, { recursive: true, force: true });
+      }
+      fs.rmSync(fullPath, { force: true });
+      deadLettered += 1;
+      continue;
+    }
+
     const pdfDone = !entry.pdfPath || Boolean(res.pdf?.published);
     const jsonDone = !entry.jsonPath || Boolean(res.json?.published);
-    if (!res.fenced && pdfDone && jsonDone) {
-      if (shouldCleanup && isSafeAttemptCleanupDir(entry.cleanupDir, entry.attemptId) && fs.existsSync(entry.cleanupDir)) {
+    if (pdfDone && jsonDone) {
+      if (effectivePolicy.cleanupAfterPublication && isSafeAttemptCleanupDir(entry.cleanupDir, identity) && fs.existsSync(entry.cleanupDir)) {
         fs.rmSync(entry.cleanupDir, { recursive: true, force: true });
       }
       fs.rmSync(fullPath, { force: true });
@@ -1197,6 +1357,10 @@ module.exports = {
   flushPublicationSpool,
   pruneExpiredDevArtifacts,
   writeAttemptMarker,
+  isSafeAttemptCleanupDir,
+  getDefaultStateRoot,
   getDefaultSpoolDir,
+  getDefaultWorkerReportsDir,
   getDirSizeBytes,
+  getTotalRecoveryBytes,
 };
