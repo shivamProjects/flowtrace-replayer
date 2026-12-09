@@ -6,7 +6,11 @@
  * and telemetry callbacks.
  */
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const SpecRunner = require('../run/specRunner');
+const ReportGenerator = require('../reporting/reportGenerator');
 const { CallbackClient } = require('../platform/callbackClient');
 const { CallbackJournal } = require('../platform/callbackJournal');
 
@@ -135,6 +139,8 @@ async function executeRun(claimData) {
   runSequentialHeartbeats();
 
   const startTime = Date.now();
+  const reportRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-worker-report-'));
+  const screenshotDir = path.join(reportRootDir, String(runId));
 
   try {
     if (!run.executionRequest) {
@@ -172,6 +178,7 @@ async function executeRun(claimData) {
 
     const replayResult = await runner.replay(steps, {
       headless: true,
+      screenshotDir,
       aiRecovery: process.env.AI_RECOVERY_ENABLED !== 'false',
       knownErrorTypes: executionRequest.knownErrorTypes,
       parameters: executionRequest.parameters,
@@ -188,6 +195,58 @@ async function executeRun(claimData) {
 
     if (replayResult.outputs && Object.keys(replayResult.outputs).length > 0) {
       await callbackClient.postOutputs(replayResult.outputs);
+    }
+
+    // Generate consolidated PDF report (embedding step screenshots) and upload to Control Plane
+    try {
+      const prevLocalStorage = process.env.USE_LOCAL_STORAGE;
+      process.env.USE_LOCAL_STORAGE = 'true';
+      let pdfPath;
+      try {
+        const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
+        const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
+        await gen.createReportDirectory();
+        const pdfOut = await gen.generatePDFReport({
+          executionId: runId,
+          runId,
+          scriptId: run.recordingId || runId,
+          scriptCode,
+          scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
+          status: replayResult.success ? 'PASSED' : 'FAILED',
+          startTime: new Date(startTime).toISOString(),
+          endTime: new Date().toISOString(),
+          duration: totalDuration,
+          environmentName: executionRequest.environmentName || undefined,
+          environmentUrl: run.baseUrl || undefined,
+          results: replayResult.results || [],
+        });
+        pdfPath = typeof pdfOut === 'string' ? pdfOut : pdfOut?.pdfPath;
+      } finally {
+        if (prevLocalStorage === undefined) delete process.env.USE_LOCAL_STORAGE;
+        else process.env.USE_LOCAL_STORAGE = prevLocalStorage;
+      }
+
+      if (pdfPath && fs.existsSync(pdfPath)) {
+        const pdfBytes = fs.readFileSync(pdfPath);
+        const form = new FormData();
+        form.append('kind', 'report');
+        form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), path.basename(pdfPath));
+        const uploadRes = await fetch(`${CONTROL_PLANE_URL}/api/v1/runs/${runId}/artifacts`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${executionToken}`,
+          },
+          body: form,
+        });
+        if (uploadRes.ok) {
+          console.log(`[${runId}] PDF report uploaded (${pdfBytes.byteLength} bytes)`);
+        } else {
+          const errText = await uploadRes.text().catch(() => '');
+          console.warn(`[${runId}] PDF report upload returned HTTP ${uploadRes.status}: ${errText}`);
+        }
+      }
+    } catch (pdfErr) {
+      console.warn(`[${runId}] PDF report generation/upload failed: ${pdfErr.message}`);
     }
 
     await callbackClient.postComplete(
@@ -229,6 +288,9 @@ async function executeRun(claimData) {
       clearTimeout(safetyDeadlineTimer);
       safetyDeadlineTimer = null;
     }
+    try {
+      fs.rmSync(reportRootDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 
