@@ -2,7 +2,8 @@
  * FlowTrace PDF Report V2 — Canonical ReportModel & Sanitization
  *
  * Single source of truth for execution metrics, status mapping, phase grouping,
- * and secret redaction. Never fabricates missing data.
+ * and secret redaction. Never fabricates missing data or defaults unknown steps
+ * to passed.
  */
 
 const SECRET_KEY_RE =
@@ -32,6 +33,7 @@ function redactTextSecrets(text) {
   let str = String(text);
   str = str.replace(/(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, '$1[REDACTED]');
   str = str.replace(/(Basic\s+)[A-Za-z0-9+/]+=*/gi, '$1[REDACTED]');
+  str = str.replace(/(password\s*[:=]\s*)\S+/gi, '$1[REDACTED]');
   return str;
 }
 
@@ -85,12 +87,17 @@ function normalizeRunStatus(raw) {
 }
 
 function normalizeStepStatus(step) {
-  const raw = String(step.status || (step.success === true ? 'passed' : step.success === false ? 'failed' : '')).toLowerCase();
+  const raw = String(
+    step.status || (step.success === true ? 'passed' : step.success === false ? 'failed' : ''),
+  )
+    .trim()
+    .toLowerCase();
   if (raw === 'passed' || raw === 'success') return 'passed';
   if (raw === 'failed' || raw === 'error' || raw === 'errored') return 'failed';
   if (raw === 'skipped') return 'skipped';
   if (raw === 'unexecuted' || raw === 'not_run' || raw === 'pending') return 'unexecuted';
-  return step.error ? 'failed' : 'passed';
+  if (step.error) return 'failed';
+  return 'unknown';
 }
 
 function formatUtcTimestamp(ts) {
@@ -119,6 +126,15 @@ function formatDuration(ms) {
   return `${mins}m ${secs}s`;
 }
 
+function sanitizeLocator(rawLocator) {
+  if (!rawLocator) return null;
+  let str = redactTextSecrets(String(rawLocator));
+  if (/password|secret|token|credential/i.test(str) && /value\s*=|text\s*=|\[value=/i.test(str)) {
+    str = str.replace(/(value\s*=\s*["'])([^"']*)(["'])/gi, '$1[REDACTED]$3');
+  }
+  return str;
+}
+
 function buildReportModel(executionData = {}, options = {}) {
   const runStatus = normalizeRunStatus(executionData.status);
   const rawResults = Array.isArray(executionData.results) ? executionData.results : [];
@@ -130,32 +146,49 @@ function buildReportModel(executionData = {}, options = {}) {
     const stepNumber = stepIndex + 1;
     const status = normalizeStepStatus(s);
     const healed = Boolean(s.healed || s.healInfo);
-    const durationMs = Number.isFinite(Number(s.durationMs ?? s.duration))
-      ? Number(s.durationMs ?? s.duration)
-      : null;
+    const hasDuration =
+      (s.durationMs !== undefined && s.durationMs !== null && Number.isFinite(Number(s.durationMs))) ||
+      (s.duration !== undefined && s.duration !== null && Number.isFinite(Number(s.duration)));
+    const durationMs =
+      status === 'unexecuted' || status === 'skipped'
+        ? null
+        : hasDuration
+          ? Number(s.durationMs ?? s.duration)
+          : null;
+
+    const isSensitiveField = SECRET_KEY_RE.test(
+      String(s.description || s.fieldName || s.action || ''),
+    );
 
     return {
       stepIndex,
       stepNumber,
       code: String(stepNumber).padStart(3, '0'),
-      action: s.action || 'step',
+      destName: `step_${String(stepNumber).padStart(3, '0')}`,
+      action: s.action || '—',
       description: redactTextSecrets(s.description || s.label || s.action || `Step ${stepNumber}`),
+      target: sanitizeLocator(s.target || s.semanticTarget || null),
       phase: s.phase ? String(s.phase) : null,
       status,
       healed,
       healInfo: s.healInfo ? sanitizeRecord(s.healInfo) : null,
-      originalLocator: s.originalLocator || s.healInfo?.originalLocator || s.selector || null,
-      recoveredLocator: s.recoveredLocator || s.healInfo?.recoveredLocator || null,
-      healStrategy: s.healInfo?.strategy || s.healStrategy || null,
+      originalLocator: sanitizeLocator(s.originalLocator || s.healInfo?.originalLocator || s.selector || null),
+      recoveredLocator: sanitizeLocator(s.recoveredLocator || s.healInfo?.recoveredLocator || null),
+      healStrategy: s.healInfo?.strategy || s.healStrategy ? redactTextSecrets(s.healInfo?.strategy || s.healStrategy) : null,
+      attempts: Number.isFinite(Number(s.attempts)) ? Number(s.attempts) : null,
+      errorCategory: s.errorCategory ? String(s.errorCategory) : null,
+      timestamp: s.timestamp ? formatUtcTimestamp(s.timestamp) : null,
       durationMs,
       durationLabel: formatDuration(durationMs),
-      value: SECRET_KEY_RE.test(String(s.description || s.fieldName || s.action || ''))
+      value: isSensitiveField
         ? '[REDACTED]'
-        : redactTextSecrets(s.value ?? null),
+        : s.value !== undefined && s.value !== null
+          ? redactTextSecrets(s.value)
+          : null,
       error: s.error ? redactTextSecrets(s.error) : null,
       expected: s.expected ? redactTextSecrets(s.expected) : null,
       actual: s.actual ? redactTextSecrets(s.actual) : null,
-      screenshotFile: s.screenshotFile || `step_${stepIndex}.png`,
+      screenshotFile: s.screenshotFile !== undefined ? s.screenshotFile : `step_${stepIndex}.png`,
       checkpoint: Boolean(s.checkpoint),
     };
   });
@@ -166,15 +199,23 @@ function buildReportModel(executionData = {}, options = {}) {
   const passedCount = steps.filter((s) => s.status === 'passed').length;
   const failedCount = steps.filter((s) => s.status === 'failed').length;
   const skippedCount = steps.filter((s) => s.status === 'skipped').length;
-  const unexecutedCount = Math.max(0, plannedSteps - passedCount - failedCount - skippedCount);
+  const unknownCount = steps.filter((s) => s.status === 'unknown').length;
+  // R06 / R14: executedSteps counts only attempted steps (passed + failed + unknown), never unexecuted/skipped
+  const executedSteps = passedCount + failedCount + unknownCount;
+  const unexecutedCount = Math.max(
+    steps.filter((s) => s.status === 'unexecuted').length,
+    plannedSteps - executedSteps - skippedCount,
+  );
   const healedSteps = steps.filter((s) => s.healed);
   const healCount = Number.isFinite(Number(executionData.healCount))
     ? Math.max(Number(executionData.healCount), healedSteps.length)
     : healedSteps.length;
-  const executedTerminal = passedCount + failedCount;
-  const passRate = executedTerminal > 0 ? Math.round((passedCount / executedTerminal) * 100) : null;
 
-  // Phase grouping ONLY when authoritative phase metadata exists
+  const executedTerminal = passedCount + failedCount;
+  const executedPassRate = executedTerminal > 0 ? Math.round((passedCount / executedTerminal) * 100) : null;
+  const executionCoverage = plannedSteps > 0 ? Math.round((executedSteps / plannedSteps) * 100) : null;
+
+  // R10: Phase grouping only when authoritative phase metadata exists, with separate planned/attempted/passed/failed counts
   const hasPhaseMetadata = steps.some((s) => Boolean(s.phase));
   const phases = [];
   if (hasPhaseMetadata) {
@@ -188,33 +229,66 @@ function buildReportModel(executionData = {}, options = {}) {
           endStep: s.stepNumber,
           steps: [],
           durationMs: 0,
+          hasMeasuredDuration: false,
+          attempted: 0,
           passed: 0,
           failed: 0,
+          unexecuted: 0,
           healed: 0,
         });
       }
       const p = map.get(name);
       p.steps.push(s);
       p.endStep = s.stepNumber;
-      if (s.durationMs !== null) p.durationMs += s.durationMs;
-      if (s.status === 'passed') p.passed += 1;
-      if (s.status === 'failed') p.failed += 1;
+      if (s.durationMs !== null) {
+        p.durationMs += s.durationMs;
+        p.hasMeasuredDuration = true;
+      }
+      if (s.status === 'passed') {
+        p.passed += 1;
+        p.attempted += 1;
+      } else if (s.status === 'failed') {
+        p.failed += 1;
+        p.attempted += 1;
+      } else if (s.status === 'unexecuted') {
+        p.unexecuted += 1;
+      } else if (s.status === 'unknown') {
+        p.attempted += 1;
+      }
       if (s.healed) p.healed += 1;
     }
     phases.push(...map.values());
   }
 
+  // R09: Exclude unexecuted and skipped steps from slowest-step performance analysis
   const slowestSteps = [...steps]
-    .filter((s) => s.durationMs !== null)
+    .filter((s) => s.status !== 'unexecuted' && s.status !== 'skipped' && s.durationMs !== null)
     .sort((a, b) => b.durationMs - a.durationMs)
     .slice(0, 5);
 
   const failedSteps = steps.filter((s) => s.status === 'failed');
 
+  // R13: Distinguish total wall-clock time, measured step sum, and unattributed overhead
+  const hasAnyStepDuration = steps.some((s) => s.durationMs !== null);
+  const measuredStepMs = hasAnyStepDuration
+    ? steps.reduce((acc, s) => acc + (s.durationMs || 0), 0)
+    : null;
+  const durationMs =
+    executionData.duration !== undefined &&
+    executionData.duration !== null &&
+    Number.isFinite(Number(executionData.duration))
+      ? Number(executionData.duration)
+      : null;
+  const unattributedOverheadMs =
+    durationMs !== null && measuredStepMs !== null && durationMs >= measuredStepMs
+      ? durationMs - measuredStepMs
+      : null;
+
   // Business outputs (sanitized)
-  const rawOutputs = executionData.outputs && typeof executionData.outputs === 'object'
-    ? sanitizeRecord(executionData.outputs)
-    : {};
+  const rawOutputs =
+    executionData.outputs && typeof executionData.outputs === 'object'
+      ? sanitizeRecord(executionData.outputs)
+      : {};
   const outputs = Object.entries(rawOutputs).filter(([, v]) => v !== undefined);
 
   // Parameters (sanitized)
@@ -253,10 +327,6 @@ function buildReportModel(executionData = {}, options = {}) {
     ? executionData.auditTrail.map((a) => sanitizeRecord(a))
     : [];
 
-  const durationMs = Number.isFinite(Number(executionData.duration))
-    ? Number(executionData.duration)
-    : null;
-
   return {
     reportVersion: 'V2',
     profile: options.profile || 'standard',
@@ -264,37 +334,49 @@ function buildReportModel(executionData = {}, options = {}) {
     run: {
       runId: String(executionData.runId || executionData.executionId || '—'),
       executionId: String(executionData.executionId || executionData.runId || '—'),
+      attempt: executionData.attempt !== undefined ? String(executionData.attempt) : '—',
       status: runStatus,
-      suiteName: executionData.suiteName || null,
-      flowName: executionData.scriptName || executionData.flowName || 'FlowTrace Execution',
-      flowCode: executionData.scriptCode || '—',
+      suiteName: executionData.suiteName ? redactTextSecrets(executionData.suiteName) : null,
+      flowName: redactTextSecrets(executionData.scriptName || executionData.flowName || 'FlowTrace Execution'),
+      flowCode: executionData.scriptCode ? String(executionData.scriptCode) : '—',
+      recordingId: executionData.scriptId ? String(executionData.scriptId) : '—',
       recordingVersion: executionData.recordingVersion ? String(executionData.recordingVersion) : '—',
       environmentName: executionData.environmentName || executionData.instanceName || '—',
       targetUrl: sanitizeUrl(executionData.environmentUrl || executionData.baseUrl),
-      triggerType: executionData.triggerType || 'Manual',
+      triggerType: executionData.triggerType ? String(executionData.triggerType) : '—',
       triggeredBy: executionData.triggeredBy || executionData.userName || '—',
-      workerNode: executionData.workerNode || '—',
-      browser: executionData.browser || 'Chromium',
-      protocolVersion: executionData.protocolVersion || '2.0',
+      workerNode: executionData.workerNode ? String(executionData.workerNode) : '—',
+      browser: executionData.browser ? String(executionData.browser) : '—',
+      browserVersion: executionData.browserVersion ? String(executionData.browserVersion) : '—',
+      protocolVersion: executionData.protocolVersion ? String(executionData.protocolVersion) : '—',
       startedAt: formatUtcTimestamp(executionData.startTime || executionData.executedAt),
       completedAt: formatUtcTimestamp(executionData.endTime),
       completedDateShort: formatShortDate(executionData.endTime || executionData.startTime || executionData.executedAt),
       durationMs,
       durationLabel: formatDuration(durationMs),
+      measuredStepMs,
+      measuredStepLabel: formatDuration(measuredStepMs),
+      unattributedOverheadMs,
+      unattributedOverheadLabel: formatDuration(unattributedOverheadMs),
       errorMessage: executionData.errorMessage ? redactTextSecrets(executionData.errorMessage) : null,
-      applicationLabel: executionData.applicationLabel || 'FLOWTRACE AUTOMATION',
+      applicationLabel: executionData.applicationLabel
+        ? String(executionData.applicationLabel)
+        : 'FLOWTRACE AUTOMATION',
     },
     metrics: {
       plannedSteps,
-      executedSteps: steps.length,
+      executedSteps,
       passedCount,
       failedCount,
       skippedCount,
       unexecutedCount,
+      unknownCount,
       healedCount: healCount,
-      passedCleanCount: Math.max(0, passedCount - healedSteps.length),
-      passRate,
-      passRateLabel: passRate !== null ? `${passRate}%` : '—',
+      passedCleanCount: Math.max(0, passedCount - healedSteps.filter((s) => s.status === 'passed').length),
+      executedPassRate,
+      executedPassRateLabel: executedPassRate !== null ? `${executedPassRate}%` : '—',
+      executionCoverage,
+      executionCoverageLabel: executionCoverage !== null ? `${executionCoverage}%` : '—',
     },
     phases,
     slowestSteps,
@@ -312,6 +394,7 @@ module.exports = {
   normalizeRunStatus,
   sanitizeUrl,
   sanitizeRecord,
+  sanitizeLocator,
   redactTextSecrets,
   formatDuration,
 };

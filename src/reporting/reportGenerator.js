@@ -2121,35 +2121,28 @@ class ReportGenerator {
         const stream = fs.createWriteStream(pdfPath);
         doc.pipe(stream);
 
-        const logoPath = PRODUCT_LOGO || null;
+        // 1. Executive summary + inline Failure Analysis callout + optional Contents index
+        sections.renderExecutiveSummary(doc, model, manifest);
 
-        // 1. Executive summary (always Page 1)
-        sections.renderExecutiveSummary(doc, model, logoPath);
-
-        // 2. Failure analysis immediately after Executive Summary for failed/errored runs
-        if (model.run.status !== "PASSED") {
-          sections.renderFailureAnalysis(doc, model, logoPath);
-        }
-
-        // 3. Execution analysis (phase timings, notable events, slowest steps)
+        // 2. Execution analysis (phase timings, slowest executed steps)
         if (profile.includeAnalysis) {
-          sections.renderExecutionAnalysis(doc, model, logoPath);
+          sections.renderExecutionAnalysis(doc, model);
         }
 
-        // 4. AI self-healing evidence
+        // 3. AI self-healing evidence
         if (model.healedSteps.length > 0) {
-          sections.renderHealingSummary(doc, model, logoPath);
+          sections.renderHealingSummary(doc, model, manifest);
         }
 
-        // 5. Complete step execution timeline with clickable Evidence links
-        sections.renderStepTimeline(doc, model, manifest, logoPath);
+        // 4. Complete step execution timeline with clickable Evidence links
+        sections.renderStepTimeline(doc, model, manifest);
 
-        // 6. Visual screenshot evidence appendix (2-up or full-page for failures/heals)
-        renderEvidencePages(doc, manifest, model, logoPath);
+        // 5. Visual screenshot evidence appendix (content-fit cards, back-links)
+        renderEvidencePages(doc, manifest, model);
 
-        // 7. Execution parameters, audit trail, technical metadata & integrity
-        sections.renderExecutionParameters(doc, model, profile, logoPath);
-        sections.renderAuditAndIntegrity(doc, model, manifest, profile, logoPath);
+        // 6. Execution parameters, audit trail, technical metadata & inventory
+        sections.renderExecutionParameters(doc, model, profile);
+        sections.renderAuditAndIntegrity(doc, model, manifest, profile);
 
         // Stamp page footers across all pages
         const pageRange = doc.bufferedPageRange();
