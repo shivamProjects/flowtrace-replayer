@@ -341,201 +341,184 @@ class ReportGenerator {
           this.drawPageHeader(doc, logoPathLeft, logoPathRight);
         };
 
-        // Header
-        doc.y = 60; // Start content below header
-        doc
-          .fontSize(20)
-          .font("Helvetica-Bold")
-          .fillColor("#212529")
-          .text("Execution Report", 0, doc.y, { width: 595, align: "center" });
-        doc.moveDown(1);
+        // Modern FlowTrace Workbench Header Banner
+        const rawStatus = String(executionData.status || "UNKNOWN").toUpperCase();
+        const isPassed = rawStatus === "PASSED" || rawStatus === "SUCCESS";
+        const statusLabel = isPassed ? "PASSED" : rawStatus;
+        const statusColor = isPassed ? "#059669" : "#DC2626";
+        const statusBg = isPassed ? "#ECFDF5" : "#FEF2F2";
 
-        // Execution Summary Table - New 4-column format
+        const executedDate = new Date(
+          executionData.executedAt || executionData.startTime || Date.now(),
+        );
+        const safeDate = Number.isNaN(executedDate.getTime())
+          ? new Date()
+          : executedDate;
+        const formattedDate = safeDate.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+
+        const resultsList = Array.isArray(executionData.results)
+          ? executionData.results
+          : [];
+        const normList = Array.isArray(executionData.normalizedSteps)
+          ? executionData.normalizedSteps
+          : [];
+        const totalStepsCount = Math.max(resultsList.length, normList.length);
+        const passedStepsCount = resultsList.filter(
+          (r) => String(r.status || "").toLowerCase() === "passed" || r.success === true,
+        ).length;
+        const failedStepsCount = resultsList.filter(
+          (r) => String(r.status || "").toLowerCase() === "failed" || r.success === false,
+        ).length;
+        const healedSteps = resultsList.filter((r) => Boolean(r.healed || r.healInfo));
+        const healCount = Number(executionData.healCount ?? healedSteps.length) || 0;
+        const durationMs = Number(executionData.duration || 0);
+        const durationLabel =
+          durationMs >= 1000 ? `${(durationMs / 1000).toFixed(2)}s` : `${durationMs}ms`;
+
         const tableX = 50;
-        const tableY = doc.y;
         const tableWidth = 495;
-        const rowHeight = 35;
-        const col1Width = 100; // Label column 1
-        const col2Width = 147.5; // Value column 1
-        const col3Width = 85; // Label column 2
-        const col4Width = 162.5; // Value column 2
-        const cellPadding = 10;
-        const borderColor = "#000000";
+        const borderColor = "#CBD5E1";
         const whiteColor = "#FFFFFF";
-        const labelBgColor = "#F8F9FA";
+        const labelBgColor = "#F8FAFC";
+        const pageX = 45;
+        const contentWidth = 505;
+        let currentY = 54;
 
-        // Format date/time as mm/dd/yyyy HH:MM:SS AM
-        const executedDate = new Date(executionData.executedAt);
-        const month = String(executedDate.getMonth() + 1).padStart(2, '0');
-        const day = String(executedDate.getDate()).padStart(2, '0');
-        const year = executedDate.getFullYear();
-
-        let hours = executedDate.getHours();
-        const minutes = String(executedDate.getMinutes()).padStart(2, '0');
-        const seconds = String(executedDate.getSeconds()).padStart(2, '0');
-        const ampm = hours >= 12 ? 'PM' : 'AM';
-        hours = hours % 12;
-        hours = hours ? hours : 12;
-        const formattedHours = String(hours).padStart(2, '0');
-
-        const formattedDate = `${month}/${day}/${year} ${formattedHours}:${minutes}:${seconds} ${ampm}`;
-
-        // Capitalize username
-        const rawUsername = executionData.userName || "-";
-        const capitalizedUserName = rawUsername !== "-"
-          ? rawUsername.charAt(0).toUpperCase() + rawUsername.slice(1).toLowerCase()
-          : "-";
-
-        // Draw table shadow
-        doc.save();
+        // Top Accent Banner Card
+        doc.roundedRect(pageX, currentY, contentWidth, 62, 6).fillAndStroke("#0F172A", "#1E293B");
+        doc.rect(pageX, currentY, 6, 62).fill("#4F46E5");
         doc
-          .rect(tableX + 3, tableY + 3, tableWidth, rowHeight * 4)
-          .fillOpacity(0.1)
-          .fill("#000000");
-        doc.restore();
+          .fontSize(16)
+          .font("Helvetica-Bold")
+          .fillColor("#FFFFFF")
+          .text("FlowTrace Automation Execution Report", pageX + 18, currentY + 12, {
+            width: contentWidth - 130,
+          });
+        doc
+          .fontSize(9.5)
+          .font("Helvetica")
+          .fillColor("#CBD5E1")
+          .text(
+            `${executionData.scriptName || "Automation Flow"}  •  ${executionData.scriptCode || "-"}`,
+            pageX + 18,
+            currentY + 36,
+            { width: contentWidth - 130, ellipsis: true },
+          );
 
-        // Helper function to draw a row
-        const drawRow = (
-          y,
-          label1,
-          value1,
-          label2,
-          value2,
-          value1BgColor = whiteColor,
-          value1Bold = false,
-        ) => {
-          // Draw row background and borders
-          doc
-            .rect(tableX, y, tableWidth, rowHeight)
-            .fillAndStroke(whiteColor, borderColor);
+        // Status Pill
+        doc.roundedRect(pageX + contentWidth - 96, currentY + 18, 82, 24, 12).fill(statusBg);
+        doc
+          .fontSize(9.5)
+          .font("Helvetica-Bold")
+          .fillColor(statusColor)
+          .text(statusLabel, pageX + contentWidth - 96, currentY + 25, {
+            width: 82,
+            align: "center",
+          });
 
-          // Vertical lines
-          doc
-            .moveTo(tableX + col1Width, y)
-            .lineTo(tableX + col1Width, y + rowHeight)
-            .stroke(borderColor);
-          doc
-            .moveTo(tableX + col1Width + col2Width, y)
-            .lineTo(tableX + col1Width + col2Width, y + rowHeight)
-            .stroke(borderColor);
-          doc
-            .moveTo(tableX + col1Width + col2Width + col3Width, y)
-            .lineTo(tableX + col1Width + col2Width + col3Width, y + rowHeight)
-            .stroke(borderColor);
+        currentY += 74;
 
-          // Label 1 (with gray background)
+        // 4-Card KPI Summary Strip
+        const cardGap = 9;
+        const cardWidth = (contentWidth - cardGap * 3) / 4;
+        const cardHeight = 48;
+        const kpis = [
+          { label: "TOTAL STEPS", value: String(totalStepsCount), color: "#0F172A" },
+          {
+            label: "PASS / FAIL",
+            value: `${passedStepsCount} / ${failedStepsCount}`,
+            color: failedStepsCount > 0 ? "#DC2626" : "#059669",
+          },
+          {
+            label: "AI HEALS",
+            value: String(healCount),
+            color: healCount > 0 ? "#D97706" : "#475569",
+          },
+          { label: "DURATION", value: durationLabel, color: "#4F46E5" },
+        ];
+
+        kpis.forEach((kpi, idx) => {
+          const cx = pageX + idx * (cardWidth + cardGap);
+          doc.roundedRect(cx, currentY, cardWidth, cardHeight, 5).fillAndStroke("#F8FAFC", "#E2E8F0");
           doc
-            .rect(tableX, y, col1Width, rowHeight)
-            .fillAndStroke(labelBgColor, borderColor);
-          doc
-            .fontSize(9)
+            .fontSize(7.5)
             .font("Helvetica-Bold")
-            .fillColor("#212529")
-            .text(label1, tableX + cellPadding, y + 12, {
-              width: col1Width - cellPadding * 2,
-            });
-
-          // Value 1 (with custom background color if provided)
+            .fillColor("#64748B")
+            .text(kpi.label, cx + 10, currentY + 9, { width: cardWidth - 20 });
           doc
-            .rect(tableX + col1Width, y, col2Width, rowHeight)
-            .fillAndStroke(value1BgColor, borderColor);
-          const value1Font = value1Bold ? "Helvetica-Bold" : "Helvetica";
-          doc
-            .fontSize(9)
-            .font(value1Font)
-            .fillColor("#495057")
-            .text(value1, tableX + col1Width + cellPadding, y + 12, {
-              width: col2Width - cellPadding * 2,
-              ellipsis: true,
+            .fontSize(13)
+            .font("Helvetica-Bold")
+            .fillColor(kpi.color)
+            .text(kpi.value, cx + 10, currentY + 23, { width: cardWidth - 20, ellipsis: true });
+        });
+
+        currentY += cardHeight + 12;
+
+        // Clean 2-Column Run & Environment Metadata Card
+        const metaRows = [
+          ["Run ID", String(executionData.runId || executionData.executionId || "-"), "Executed At", formattedDate],
+          [
+            "Environment",
+            executionData.environmentName || executionData.instanceName || "-",
+            "Target URL",
+            executionData.environmentUrl || executionData.baseUrl || "-",
+          ],
+          [
+            "Flow / Script",
+            executionData.scriptName || "-",
+            "Triggered By",
+            executionData.userName || "Autonomous Worker",
+          ],
+        ];
+        const metaRowH = 26;
+        doc.roundedRect(pageX, currentY, contentWidth, metaRowH * metaRows.length, 5).fillAndStroke("#FFFFFF", "#CBD5E1");
+        metaRows.forEach((r, idx) => {
+          const ry = currentY + idx * metaRowH;
+          if (idx > 0) {
+            doc.moveTo(pageX, ry).lineTo(pageX + contentWidth, ry).stroke("#E2E8F0");
+          }
+          doc.fontSize(8).font("Helvetica-Bold").fillColor("#64748B").text(r[0], pageX + 10, ry + 8, { width: 70 });
+          doc.fontSize(8.5).font("Helvetica").fillColor("#0F172A").text(r[1], pageX + 82, ry + 8, { width: 165, ellipsis: true });
+          doc.fontSize(8).font("Helvetica-Bold").fillColor("#64748B").text(r[2], pageX + 258, ry + 8, { width: 70 });
+          doc.fontSize(8.5).font("Helvetica").fillColor("#0F172A").text(r[3], pageX + 330, ry + 8, { width: 165, ellipsis: true });
+        });
+
+        currentY += metaRowH * metaRows.length + 14;
+
+        // Captured Transaction Outputs (if present, redacting any secret fields)
+        if (executionData.outputs && typeof executionData.outputs === "object") {
+          const outEntries = Object.entries(executionData.outputs).filter(([, v]) => v !== undefined);
+          if (outEntries.length > 0) {
+            doc.fontSize(11).font("Helvetica-Bold").fillColor("#0F172A").text("Captured Transaction Outputs", pageX, currentY);
+            currentY += 16;
+            const outRowH = 22;
+            doc.roundedRect(pageX, currentY, contentWidth, outRowH * outEntries.length, 4).fillAndStroke("#F8FAFC", "#CBD5E1");
+            outEntries.forEach(([k, v], idx) => {
+              const oy = currentY + idx * outRowH;
+              if (idx > 0) doc.moveTo(pageX, oy).lineTo(pageX + contentWidth, oy).stroke("#E2E8F0");
+              const safeVal = SECRET_FIELD_RE.test(String(k)) ? "[REDACTED]" : String(v ?? "null");
+              doc.fontSize(8.5).font("Helvetica-Bold").fillColor("#334155").text(String(k), pageX + 10, oy + 6, { width: 160, ellipsis: true });
+              doc.fontSize(8.5).font("Helvetica").fillColor("#0F172A").text(safeVal, pageX + 178, oy + 6, { width: 315, ellipsis: true });
             });
-
-          // Label 2 (with gray background)
-          if (label2) {
-            doc
-              .rect(tableX + col1Width + col2Width, y, col3Width, rowHeight)
-              .fillAndStroke(labelBgColor, borderColor);
-            doc
-              .fontSize(9)
-              .font("Helvetica-Bold")
-              .fillColor("#212529")
-              .text(
-                label2,
-                tableX + col1Width + col2Width + cellPadding,
-                y + 12,
-                { width: col3Width - cellPadding * 2 },
-              );
+            currentY += outRowH * outEntries.length + 14;
           }
+        }
 
-          // Value 2
-          if (value2) {
-            doc
-              .fontSize(9)
-              .font("Helvetica")
-              .fillColor("#495057")
-              .text(
-                value2,
-                tableX + col1Width + col2Width + col3Width + cellPadding,
-                y + 12,
-                { width: col4Width - cellPadding * 2, ellipsis: true },
-              );
-          }
-        };
+        // AI Self-Healing Summary (if any step was healed)
+        if (healedSteps.length > 0) {
+          doc.fontSize(11).font("Helvetica-Bold").fillColor("#B45309").text(`AI Self-Healing Summary (${healedSteps.length})`, pageX, currentY);
+          currentY += 16;
+          healedSteps.forEach((hs) => {
+            const label = hs.description || hs.action || `Step ${hs.stepIndex ?? ""}`;
+            const strategy = hs.healInfo?.strategy || hs.healStrategy || "AI Locator Recovery";
+            doc.fontSize(8.5).font("Helvetica").fillColor("#1E293B").text(`• ${label} — ${strategy}`, pageX + 8, currentY, { width: contentWidth - 16 });
+            currentY += 14;
+          });
+          currentY += 6;
+        }
 
-        let currentY = tableY;
-
-        // Row 1: Execution ID | Date/User
-        drawRow(
-          currentY,
-          "Execution ID",
-          executionData.executionId.toString(),
-          "Date/User",
-          `${formattedDate} by ${capitalizedUserName}`,
-        );
-        currentY += rowHeight;
-
-        // Row 2: Status | Customer (Instance)
-        const statusBgColor =
-          executionData.status === "success" ? "#d4edda" : "#f8d7da";
-        drawRow(
-          currentY,
-          "Status",
-          executionData.status.charAt(0).toUpperCase() +
-            executionData.status.slice(1),
-          "Customer (Instance)",
-          `${executionData.customerName || "-"} (${executionData.instanceName || "-"})`,
-          statusBgColor,
-          true,
-        );
-        currentY += rowHeight;
-
-        // Row 3: Module/Business Process | Base URL
-        const moduleBusinessProcess =
-          executionData.processName && executionData.processName !== "-"
-            ? `${executionData.moduleCode}/${executionData.processName}`
-            : executionData.moduleCode || "-";
-        drawRow(
-          currentY,
-          "Module/Business Process",
-          moduleBusinessProcess,
-          "Base URL",
-          executionData.baseUrl || "-",
-        );
-        currentY += rowHeight;
-
-        // Row 4: Script Name | Script Code/ID
-        const scriptCodeText = `${executionData.scriptCode || "-"} (${executionData.scriptId || "-"})`;
-        drawRow(
-          currentY,
-          "Script Name",
-          executionData.scriptName || "-",
-          "Script Code/ID",
-          scriptCodeText,
-        );
-        currentY += rowHeight;
-
-        // Move cursor below the table
         doc.fillColor("black");
-        doc.y = tableY + rowHeight * 4 + 20;
+        doc.y = currentY + 6;
 
         // Add Script Parameters Section (if parameters exist)
         if (executionData.scriptParameters) {
