@@ -205,6 +205,36 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (req.url && req.url.startsWith('/redirect-cross-origin?to=')) {
+    const dest = new URL(req.url, 'http://127.0.0.1').searchParams.get('to');
+    res.writeHead(302, { Location: dest });
+    res.end();
+    return;
+  }
+  if (req.url === '/redirect-302-post') {
+    res.writeHead(302, { Location: '/echo-method-body' });
+    res.end();
+    return;
+  }
+  if (req.url === '/redirect-307-post') {
+    res.writeHead(307, { Location: '/echo-method-body' });
+    res.end();
+    return;
+  }
+  if (req.url === '/echo-method-body') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        method: req.method,
+        body: Buffer.concat(chunks).toString('utf8'),
+        authorization: req.headers['authorization'] || null,
+        cookie: req.headers['cookie'] || null,
+      }));
+    });
+    return;
+  }
   if (req.url === '/echo-post' && req.method === 'POST') {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -390,7 +420,76 @@ try {
   assert.equal(largeLen, 2 * 1024 * 1024);
   pass('playwright/delivers-large-2mb-response-intact');
 
+  // AUD-03: 302 POST -> GET clears body, while 307 POST preserves method & body
+  const postRedirectResults = await postPage.evaluate(async (targetOrigin) => {
+    const r302 = await fetch(`${targetOrigin}/redirect-302-post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer same-origin-secret' },
+      body: JSON.stringify({ step: '302' }),
+    }).then((r) => r.json());
+    const r307 = await fetch(`${targetOrigin}/redirect-307-post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer same-origin-secret' },
+      body: JSON.stringify({ step: '307' }),
+    }).then((r) => r.json());
+    return { r302, r307 };
+  }, origin);
+  assert.equal(postRedirectResults.r302.method, 'GET');
+  assert.equal(postRedirectResults.r302.body, '');
+  assert.equal(postRedirectResults.r302.authorization, 'Bearer same-origin-secret');
+  assert.equal(postRedirectResults.r307.method, 'POST');
+  assert.equal(postRedirectResults.r307.body, JSON.stringify({ step: '307' }));
+  pass('playwright/302-post-downgrades-to-get-and-307-preserves-post-body');
+
   await context.close();
+
+  // AUD-03: Cross-origin redirect strips Authorization and Cookie, and maxResponseBytes blocks oversized payloads
+  const crossServer = http.createServer((req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'access-control-allow-origin': '*',
+    });
+    res.end(JSON.stringify({
+      authorization: req.headers['authorization'] || null,
+      cookie: req.headers['cookie'] || null,
+      xApiKey: req.headers['x-api-key'] || null,
+    }));
+  });
+  await new Promise((resolve) => crossServer.listen(0, '127.0.0.1', resolve));
+  const crossPort = crossServer.address().port;
+
+  const capEvents = [];
+  const capContext = await browser.newContext();
+  await installSsrfContextGuard(capContext, {
+    isProduction: true,
+    allowLoopback: true,
+    maxResponseBytes: 1024 * 1024, // 1 MiB cap for test
+    onBlocked: (ev) => capEvents.push(ev),
+    log: () => {},
+  });
+  const capPage = await capContext.newPage();
+  await capPage.goto(`${origin}/ok`, { waitUntil: 'domcontentloaded' });
+  const crossHeaders = await capPage.evaluate(async ({ targetOrigin, targetCrossPort }) => {
+    const dest = encodeURIComponent(`http://127.0.0.1:${targetCrossPort}/echo`);
+    const res = await fetch(`${targetOrigin}/redirect-cross-origin?to=${dest}`, {
+      headers: { authorization: 'Bearer top-secret', 'x-api-key': 'secret-key' },
+    });
+    return { status: res.status, json: await res.json() };
+  }, { targetOrigin: origin, targetCrossPort: crossPort });
+  assert.equal(crossHeaders.status, 200);
+  assert.equal(crossHeaders.json.authorization, null);
+  assert.equal(crossHeaders.json.xApiKey, null);
+  pass('playwright/cross-origin-redirect-strips-sensitive-headers');
+
+  // Also test maxResponseBytes blocking 2 MB /large-payload
+  await assert.rejects(() => capPage.evaluate(async (o) => fetch(`${o}/large-payload`), origin));
+  assert.ok(
+    capEvents.some((e) => e.url.includes('/large-payload') && e.reason.includes('exceeded limit')),
+    'Expected oversized response > maxResponseBytes to be aborted',
+  );
+  await capContext.close();
+  await new Promise((resolve) => crossServer.close(resolve));
+  pass('playwright/max-response-bytes-bounds-proxy-memory');
 
   // 4b. DNS rebinding inside Playwright BrowserContext
   const rebindEvents = [];
