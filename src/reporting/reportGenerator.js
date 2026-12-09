@@ -2084,6 +2084,7 @@ class ReportGenerator {
    * Does not mutate process-wide environment variables.
    */
   async generateV2PDFReport(executionData, options = {}) {
+    const crypto = require("node:crypto");
     const { resolveProfile, PAGE, COLORS, FONTS } = require("./reportConfig");
     const { buildReportModel } = require("./reportModel");
     const layout = require("./reportLayout");
@@ -2094,8 +2095,13 @@ class ReportGenerator {
     const profile = {
       ...baseProfile,
       enableTargetCrop: options.enableTargetCrop === true,
+      includeEvidenceHashAppendix: options.includeEvidenceHashAppendix === true,
+      includeRawLocatorsInPdf:
+        options.includeRawLocatorsInPdf !== undefined
+          ? Boolean(options.includeRawLocatorsInPdf)
+          : baseProfile.includeRawLocatorsInPdf,
     };
-    const model = buildReportModel(executionData, { profile: profile.name });
+    const model = options.preparedModel || buildReportModel(executionData, { profile: profile.name });
     await this.createReportDirectory();
 
     const timestamp = new Date()
@@ -2108,7 +2114,8 @@ class ReportGenerator {
     const fileName = `${runId}-${this.executionId}-${scriptCode}-v2-${timestamp}.pdf`;
     const pdfPath = options.outputPath || path.join(this.executionReportDir, fileName);
 
-    const manifest = await prepareEvidenceManifest(model, this.screenshotsDir, profile);
+    const manifest =
+      options.preparedManifest || (await prepareEvidenceManifest(model, this.screenshotsDir, profile));
     const sectionTracker = { sections: new Map(), contentsRows: [] };
 
     return new Promise((resolve, reject) => {
@@ -2121,6 +2128,7 @@ class ReportGenerator {
             Title: `FlowTrace Report — ${model.run.flowName}`,
             Author: "FlowTrace Automation Workbench",
             Subject: `Run ${model.run.runId} (${model.run.status})`,
+            Keywords: `profile=${profile.name};generatedAt=${model.generatedAtIso}`,
           },
         });
         const stream = fs.createWriteStream(pdfPath);
@@ -2134,9 +2142,9 @@ class ReportGenerator {
           sections.renderExecutionAnalysis(doc, model, sectionTracker);
         }
 
-        // 3. AI self-healing evidence
+        // 3. AI self-healing summary (business-friendly by default; raw locators in JSON / Audit)
         if (model.healedSteps.length > 0) {
-          sections.renderHealingSummary(doc, model, manifest, sectionTracker);
+          sections.renderHealingSummary(doc, model, manifest, sectionTracker, profile);
         }
 
         // 4. Complete step execution timeline with clickable Evidence links
@@ -2145,7 +2153,7 @@ class ReportGenerator {
         // 5. Visual screenshot evidence appendix (content-fit cards, back-links)
         renderEvidencePages(doc, manifest, model, sectionTracker);
 
-        // 6. Execution parameters, audit trail, technical metadata & inventory
+        // 6. Execution parameters & optional audit trail (technical diagnostics live in JSON)
         sections.renderExecutionParameters(doc, model, profile, sectionTracker);
         sections.renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker);
 
@@ -2167,17 +2175,19 @@ class ReportGenerator {
         }
         for (let p = 0; p < pageRange.count; p++) {
           doc.switchToPage(pageRange.start + p);
-          layout.drawFooter(doc, p + 1, pageRange.count, model.run.runId);
+          layout.drawFooter(doc, p + 1, pageRange.count, model.run.runId, profile.label);
         }
 
         doc.flushPages();
         doc.end();
 
         stream.on("finish", () => {
-          const stat = fs.statSync(pdfPath);
+          const buf = fs.readFileSync(pdfPath);
+          const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
           resolve({
             pdfPath,
-            sizeBytes: stat.size,
+            sizeBytes: buf.length,
+            sha256,
             pageCount: pageRange.count,
             profile: profile.name,
             model,
@@ -2189,6 +2199,98 @@ class ReportGenerator {
         reject(err);
       }
     });
+  }
+
+  /**
+   * Generate canonical sanitized execution-details.json diagnostics artifact.
+   */
+  async generateJSONReport(executionData, options = {}) {
+    const crypto = require("node:crypto");
+    const { resolveProfile } = require("./reportConfig");
+    const {
+      buildReportModel,
+      buildExecutionDetailsJson,
+      validateExecutionDetailsJson,
+    } = require("./reportModel");
+    const { prepareEvidenceManifest } = require("./reportEvidence");
+
+    const profile = resolveProfile(options.profile);
+    const model = options.preparedModel || buildReportModel(executionData, { profile: profile.name });
+    const manifest =
+      options.preparedManifest || (await prepareEvidenceManifest(model, this.screenshotsDir, profile));
+
+    await this.createReportDirectory();
+
+    const timestamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace(/\..+/, "")
+      .replace("T", "");
+    const runId = this.runId || executionData.runId || "UNKNOWN";
+    const scriptCode = this.scriptCode || executionData.scriptCode || "UNKNOWN";
+    const fileName = `${runId}-${this.executionId}-${scriptCode}-details-${timestamp}.json`;
+    const jsonPath = options.jsonOutputPath || options.outputPath || path.join(this.executionReportDir, fileName);
+
+    const { loadRuntimeConfig } = require("../config/runtimeConfig");
+    const artifactPolicy = options.artifactPolicy || loadRuntimeConfig().artifactPolicy;
+
+    const diagnostics = buildExecutionDetailsJson(model, manifest, {
+      pdfChecksum: options.pdfChecksum || null,
+      remoteVerificationStatus: options.remoteVerificationStatus || "NOT_VERIFIED",
+      artifactPolicy,
+    });
+    validateExecutionDetailsJson(diagnostics);
+
+    const payload = JSON.stringify(diagnostics, null, 2);
+    fs.writeFileSync(jsonPath, payload, "utf8");
+    const sha256 = crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+
+    return {
+      jsonPath,
+      sizeBytes: Buffer.byteLength(payload, "utf8"),
+      sha256,
+      profile: profile.name,
+      diagnostics,
+      model,
+      manifest,
+    };
+  }
+
+  /**
+   * Dual-artifact orchestrator: normalizes & sanitizes once, generates finalized PDF
+   * first, then writes execution-details.json with the finalized PDF SHA-256 checksum.
+   */
+  async generateExecutionReports(executionData, options = {}) {
+    const { resolveProfile } = require("./reportConfig");
+    const { buildReportModel } = require("./reportModel");
+    const { prepareEvidenceManifest } = require("./reportEvidence");
+
+    const baseProfile = resolveProfile(options.profile);
+    const profile = {
+      ...baseProfile,
+      enableTargetCrop: options.enableTargetCrop === true,
+      includeEvidenceHashAppendix: options.includeEvidenceHashAppendix === true,
+    };
+
+    const model = buildReportModel(executionData, { profile: profile.name });
+    const manifest = await prepareEvidenceManifest(model, this.screenshotsDir, profile);
+
+    const pdf = await this.generateV2PDFReport(executionData, {
+      ...options,
+      outputPath: options.pdfOutputPath || options.outputPath,
+      preparedModel: model,
+      preparedManifest: manifest,
+    });
+
+    const json = await this.generateJSONReport(executionData, {
+      ...options,
+      jsonOutputPath: options.jsonOutputPath,
+      preparedModel: model,
+      preparedManifest: manifest,
+      pdfChecksum: pdf.sha256,
+    });
+
+    return { pdf, json, model, manifest };
   }
 }
 

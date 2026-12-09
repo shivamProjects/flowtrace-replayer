@@ -11,6 +11,10 @@ const {
   resolveContainedScreenshotPath,
   prepareEvidenceManifest,
   publishReportArtifacts,
+  flushPublicationSpool,
+  pruneExpiredDevArtifacts,
+  writeAttemptMarker,
+  getTotalRecoveryBytes,
   EVIDENCE_STATES,
 } = require('../src/reporting/reportEvidence');
 const ReportGenerator = require('../src/reporting/reportGenerator');
@@ -346,14 +350,324 @@ try {
       assert.ok(destP.has(t), `R32/R43 (${profileName}): /GoTo target "${t}" exists in /Dests`);
     }
     if (profileName === 'compact') {
-      assert.ok(extracted.includes('EXCLUDED'), 'R46: Compact profile labels excluded evidence explicitly');
+      assert.ok(extracted.includes('Omitted'), 'R46-A: Compact profile labels excluded evidence as Omitted');
+      assert.equal(extracted.includes('EXCLUDE\nD'), false, 'R46-A: Compact label must not wrap mid-word');
     }
     if (profileName === 'audit') {
       assert.ok(destP.has('section_evidence_index'), 'R44: Shared evidence reference index exists');
-      assert.ok(extracted.includes('SHA-256'), 'R47: Audit profile includes computed evidence hash manifest');
     }
   }
-  pass('reportV2/R39-R43-R44-R45-R46-R47-pdf-extraction-and-profiles');
+
+  // 9. Dual-artifact PDF + JSON generation & reconciliation
+  const dualGen = new ReportGenerator('exec-dual', 'run-dual', 'DUAL-01', tmpDir);
+  const dualShotDir = path.join(tmpDir, 'exec-dual');
+  fs.mkdirSync(dualShotDir, { recursive: true });
+  fs.writeFileSync(path.join(dualShotDir, 'd0.png'), pngStub);
+  const dualOut = await dualGen.generateExecutionReports({
+    executionId: 'exec-dual',
+    runId: 'run-dual',
+    scriptCode: 'DUAL-01',
+    scriptName: 'Dual Artifact Reconciliation',
+    status: 'PASSED',
+    duration: 4200,
+    scriptParameters: [{ key: 'erpPassword', value: 'DualSecret99!' }],
+    outputs: { orderNumber: 'PO-9988' },
+    results: [
+      {
+        stepIndex: 0,
+        action: 'click',
+        description: 'Select Business Unit',
+        status: 'passed',
+        healed: true,
+        originalLocator: '#volatile-1',
+        recoveredLocator: 'role=combobox[name="Business Unit"]',
+        healStrategy: 'ACCESSIBLE_NAME',
+        durationMs: 1200,
+        screenshotFile: 'd0.png',
+      },
+      {
+        stepIndex: 1,
+        action: 'fill',
+        description: 'Step 2',
+        value: 'DualSecret99!',
+        status: 'passed',
+        durationMs: 300,
+        screenshotFile: 'd0.png',
+      },
+    ],
+  }, { profile: 'standard' });
+
+  const dualPdfText = extractPdfText(fs.readFileSync(dualOut.pdf.pdfPath));
+  const dualJsonRaw = fs.readFileSync(dualOut.json.jsonPath, 'utf8');
+  assert.equal(dualPdfText.includes('Technical Metadata & Evidence Inventory'), false, 'Dual-spec: no standalone Technical Metadata section in PDF');
+  assert.equal(dualPdfText.includes('Evidence Hash Manifest'), false, 'Dual-spec: no hash manifest in Standard PDF');
+  assert.equal(dualPdfText.includes('#volatile-1'), false, 'Dual-spec: raw locators omitted from Standard PDF');
+  assert.equal(dualPdfText.includes('DualSecret99!'), false, 'Dual-spec: no secret canary in PDF');
+  assert.equal(dualJsonRaw.includes('DualSecret99!'), false, 'Dual-spec: no secret canary in JSON');
+  assert.equal(dualOut.json.diagnostics.integrity.pdfChecksum, dualOut.pdf.sha256, 'Dual-spec: JSON integrity.pdfChecksum matches finalized PDF SHA-256');
+  assert.equal(dualOut.json.diagnostics.summary.plannedSteps, dualOut.pdf.model.metrics.plannedSteps);
+  assert.equal(dualOut.json.diagnostics.summary.healedSteps, 1);
+  assert.equal(dualOut.json.diagnostics.healing[0].originalLocator, '#volatile-1');
+  assert.ok(/^[0-9a-f]{64}$/.test(dualOut.json.diagnostics.evidence.items[0].sha256), 'Dual-spec: full 64-hex SHA-256 in JSON');
+  assert.equal(dualOut.json.diagnostics.runtime.browser.version, null, 'Dual-spec: unknown browser version stays null');
+  pass('reportV2/dual-artifact-pdf-and-json-reconciliation');
+
+  // R39-A: Compact profile WITHOUT scriptParameters still redacts conservative password-like step values
+  const compactNoParamsGen = new ReportGenerator('exec-r39-noparams', 'run-r39-noparams', 'SEC-02', tmpDir);
+  const compactNoParamsOut = await compactNoParamsGen.generateV2PDFReport({
+    executionId: 'exec-r39-noparams',
+    runId: 'run-r39-noparams',
+    scriptCode: 'SEC-02',
+    scriptName: 'Compact No-Params Redaction Check',
+    status: 'PASSED',
+    results: [
+      { stepIndex: 0, action: 'fill', description: 'Procurement step 3', value: 'SuperSecretPassword!', status: 'passed', durationMs: 100 },
+      { stepIndex: 1, action: 'fill', description: 'Generic step', inputType: 'password', value: 'MyRawPass987', status: 'passed', durationMs: 100 },
+    ],
+  }, { profile: 'compact' });
+  const compactNoParamsText = extractPdfText(fs.readFileSync(compactNoParamsOut.pdfPath));
+  assert.equal(compactNoParamsText.includes('SuperSecretPassword!'), false, 'R39-A: SuperSecretPassword! must be redacted in Compact without scriptParameters');
+  assert.equal(compactNoParamsText.includes('MyRawPass987'), false, 'R39-A: inputType=password must be redacted in Compact');
+  pass('reportV2/R39-A-R46-A-R47-A-compact-no-params-omitted-and-full-hash');
+
+  // 10. R38: Compact JSON independence + R2/Control Plane dual publication, spooling, fencing & env retention
+  const compactDual = await dualGen.generateExecutionReports({
+    executionId: 'exec-dual',
+    runId: 'run-compact-json',
+    scriptCode: 'COMP-01',
+    scriptName: 'Compact JSON Completeness',
+    status: 'PASSED',
+    results: Array.from({ length: 6 }, (_, i) => ({
+      stepIndex: i,
+      action: 'click',
+      description: `Step ${i + 1}`,
+      status: 'passed',
+      durationMs: 100,
+      screenshotFile: 'd0.png',
+    })),
+  }, { profile: 'compact' });
+  assert.equal(compactDual.json.diagnostics.evidence.items.length, 1, 'R38: Compact JSON retains captured evidence even when PDF omits middle steps');
+  assert.equal(compactDual.json.diagnostics.evidence.summary.stepsWithEvidence, 6);
+  assert.ok(/^[0-9a-f]{64}$/.test(compactDual.json.diagnostics.evidence.items[0].sha256));
+
+  const pubRoot = path.join(tmpDir, 'attempt-pub-1');
+  const spoolRoot = path.join(tmpDir, 'spool');
+  fs.mkdirSync(pubRoot, { recursive: true });
+  const pPdf = path.join(pubRoot, 'execution-report.pdf');
+  const pJson = path.join(pubRoot, 'execution-details.json');
+  fs.writeFileSync(pPdf, '%PDF-1.3\n%%EOF');
+  fs.writeFileSync(pJson, JSON.stringify({ schemaVersion: '1.0' }));
+
+  const { loadRuntimeConfig } = require('../src/config/runtimeConfig');
+  const prodPolicy = loadRuntimeConfig({ NODE_ENV: 'production' }).artifactPolicy;
+  const devPolicy = loadRuntimeConfig({ NODE_ENV: 'development' }).artifactPolicy;
+
+  const mockS3Keys = [];
+  const mockS3 = {
+    async uploadFile(_fp, key) {
+      mockS3Keys.push(key);
+      return { key, bucket: 'flowtrace-test', etag: '"abc123"' };
+    },
+    async verifyObjectChecksum(_key, expectedSha256) {
+      return { ok: true, remoteSha256: expectedSha256, bytes: 100 };
+    },
+  };
+
+  // 10a. Partial failure (R2 upload succeeds, Control Plane registration fails) -> retains local dir & spools without token
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => null });
+    const partialPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'ephemeral-jwt-secret-never-spool',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      spoolDir: spoolRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(partialPub.cleanedUp, false, 'R38: registration failure blocks cleanup');
+    assert.equal(partialPub.spooled, true, 'R38: failed publication writes durable spool');
+    assert.equal(fs.existsSync(pubRoot), true);
+    assert.ok(mockS3Keys.includes('org-9/run-pub-1/report/attempts/2/execution-report.pdf'));
+    assert.ok(mockS3Keys.includes('org-9/run-pub-1/report/attempts/2/execution-details.json'));
+
+    // R38-B: Spool file must NEVER persist executionToken in plaintext
+    const spoolFiles = fs.readdirSync(spoolRoot).filter((f) => f.endsWith('.json'));
+    assert.equal(spoolFiles.length, 1);
+    const spoolRaw = fs.readFileSync(path.join(spoolRoot, spoolFiles[0]), 'utf8');
+    assert.equal(spoolRaw.includes('ephemeral-jwt-secret-never-spool'), false, 'R38-B: spool must not persist executionToken');
+    assert.ok(getTotalRecoveryBytes(spoolRoot) >= fs.statSync(pPdf).size, 'R38-E: recovery byte counter includes payload bytes');
+
+    // 10a-2. R38-A: Missing remote sha256 in production Control Plane response fails closed
+    globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ artifact: { id: 'art-no-hash' } }) });
+    const missingHashPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(missingHashPub.cleanedUp, false, 'R38-A: missing remote sha256 fails closed in production');
+
+    // 10b. Development mode + both succeed with sha256 -> retains local directory
+    globalThis.fetch = async (_url, opts) => {
+      const parsed = JSON.parse(opts.body);
+      assert.equal(opts.headers['x-attempt-count'], '2', 'R38-C: x-attempt-count header sent');
+      return { ok: true, status: 201, json: async () => ({ artifact: { id: 'art-1', sha256: parsed.sha256 } }) };
+    };
+    const devPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: devPolicy,
+      cleanupDir: pubRoot,
+      spoolDir: spoolRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(devPub.cleanedUp, false, 'R38: development mode retains local artifacts');
+    assert.equal(fs.existsSync(pubRoot), true);
+
+    // 10b-2. Spool recovery flushes pending entry using workerApiKey (no stored token)
+    const flushRes = await flushPublicationSpool({
+      spoolDir: spoolRoot,
+      artifactPolicy: { ...prodPolicy, cleanupAfterPublication: false },
+      workerApiKey: 'ft_live_worker_recovery_key',
+      s3Helper: mockS3,
+      forceRetryNow: true,
+    });
+    assert.equal(flushRes.flushed, 1, 'R38-03/R38-B: spool recovery flushes spooled publication with workerApiKey');
+
+    // 10c. Fenced mid-flight -> aborts without cleanup
+    let calls = 0;
+    const midFencedPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      checkFenced: () => {
+        calls += 1;
+        return calls > 2;
+      },
+      s3Helper: mockS3,
+    });
+    assert.equal(midFencedPub.fenced, true, 'R38-05: dynamic checkFenced aborts mid-flight');
+    assert.equal(midFencedPub.cleanedUp, false);
+    assert.equal(fs.existsSync(pubRoot), true);
+
+    // 10c-2. requireBothReports rejects missing jsonPath
+    const missingJsonPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: null,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      requireBothReports: true,
+      s3Helper: mockS3,
+    });
+    assert.equal(missingJsonPub.cleanedUp, false, 'R38-06: requireBothReports fails closed when jsonPath missing');
+
+    // 10c-3. Remote checksum mismatch blocks cleanup
+    const badS3 = {
+      uploadFile: async (fp, key) => ({ key, bucket: 'flowtrace-test', etag: '"abc"' }),
+      verifyObjectChecksum: async () => ({ ok: false, remoteSha256: '0'.repeat(64), bytes: 10 }),
+    };
+    const badVerifyPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: badS3,
+    });
+    assert.equal(badVerifyPub.cleanedUp, false, 'R38-04: checksum mismatch blocks cleanup');
+
+    // 10c-4. Attempt marker mismatch protects concurrent attempt dir
+    writeAttemptMarker(pubRoot, { runId: 'run-pub-1', attemptId: 99, orgId: 'org-9' });
+    const mismatchAttemptPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(mismatchAttemptPub.cleanedUp, false, 'R38-12: attempt marker mismatch prevents cross-attempt cleanup');
+    assert.equal(fs.existsSync(pubRoot), true);
+
+    // 10d. Matching attempt marker + Production mode + both succeed -> cleans up attempt directory
+    writeAttemptMarker(pubRoot, { runId: 'run-pub-1', attemptId: 2, orgId: 'org-9' });
+    const prodPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(prodPub.cleanedUp, true, 'R38: production mode deletes attempt dir after verified publication');
+    assert.equal(fs.existsSync(pubRoot), false);
+
+    // 10e. 72h dev TTL pruning
+    const devPruneBase = path.join(tmpDir, 'dev-prune');
+    const oldDir = path.join(devPruneBase, 'old-attempt');
+    const freshDir = path.join(devPruneBase, 'fresh-attempt');
+    fs.mkdirSync(oldDir, { recursive: true });
+    fs.mkdirSync(freshDir, { recursive: true });
+    fs.writeFileSync(path.join(oldDir, 'a.txt'), 'old');
+    fs.writeFileSync(path.join(freshDir, 'b.txt'), 'fresh');
+    const oldDate = new Date(Date.now() - 80 * 3600 * 1000);
+    fs.utimesSync(oldDir, oldDate, oldDate);
+    const pruned = pruneExpiredDevArtifacts(devPruneBase, 72);
+    assert.equal(pruned.prunedCount, 1, 'R38-09: prunes expired dev artifact dir');
+    assert.equal(fs.existsSync(oldDir), false);
+    assert.equal(fs.existsSync(freshDir), true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  pass('reportV2/R38-compact-json-r2-registration-spool-fencing-and-env-cleanup');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

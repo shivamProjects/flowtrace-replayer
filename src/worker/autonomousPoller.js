@@ -16,6 +16,17 @@ const logger = require('../services/logger');
 const { loadRuntimeConfig, getMaskedConfigSummary } = require('../config/runtimeConfig');
 const { CallbackClient } = require('../platform/callbackClient');
 const { CallbackJournal } = require('../platform/callbackJournal');
+const {
+  publishReportArtifacts,
+  flushPublicationSpool,
+  pruneExpiredDevArtifacts,
+  writeAttemptMarker,
+  getDefaultSpoolDir,
+  getDefaultWorkerReportsDir,
+  getTotalRecoveryBytes,
+} = require('../reporting/reportEvidence');
+
+const WORKER_REPORTS_BASE_DIR = getDefaultWorkerReportsDir();
 
 const config = loadRuntimeConfig();
 const CONTROL_PLANE_URL = config.controlPlaneUrl;
@@ -81,6 +92,7 @@ async function executeRun(claimData) {
   // Authoritative dynamic lease tracking from database with independent deadline timer
   const LEASE_SAFETY_BUFFER_MS = 15_000;
   let safetyDeadlineTimer = null;
+  let leaseFenced = false;
 
   function rescheduleSafetyDeadline(leaseExpiresAtIso) {
     if (safetyDeadlineTimer) {
@@ -90,7 +102,8 @@ async function executeRun(claimData) {
     const targetMs = new Date(leaseExpiresAtIso).getTime() - LEASE_SAFETY_BUFFER_MS;
     const delayMs = Math.max(0, targetMs - Date.now());
     safetyDeadlineTimer = setTimeout(async () => {
-      console.warn(`[${runId}] Independent lease safety deadline reached without renewed lease. Aborting runner locally to eliminate split-brain...`);
+      leaseFenced = true;
+      console.warn(`[${runId}] Independent lease safety deadline reached without renewed lease. Fenced & aborting runner locally to eliminate split-brain...`);
       try {
         await runner.close();
       } catch {}
@@ -134,8 +147,100 @@ async function executeRun(claimData) {
   runSequentialHeartbeats();
 
   const startTime = Date.now();
-  const reportRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-worker-report-'));
+  fs.mkdirSync(WORKER_REPORTS_BASE_DIR, { recursive: true });
+  const reportRootDir = fs.mkdtempSync(path.join(WORKER_REPORTS_BASE_DIR, 'ft-worker-report-'));
+  writeAttemptMarker(reportRootDir, {
+    runId,
+    attemptId: run.attemptCount || 1,
+    orgId: run.organizationId || run.orgId || '',
+  });
   const screenshotDir = path.join(reportRootDir, String(runId));
+
+  const isAttemptFenced = () => Boolean(leaseFenced || callbackClient.fenced);
+  const orgId = run.organizationId || run.orgId || 'default';
+
+  async function generateAndPublishTerminalReports({
+    status,
+    executionRequest = {},
+    plannedSteps = [],
+    results = [],
+    outputs = undefined,
+    healCount = 0,
+    errorMessage = undefined,
+  }) {
+    if (isAttemptFenced()) {
+      logger.warn('Skipping report publication because attempt is fenced/superseded', { runId });
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
+      return { fenced: true, cleanedUp: false };
+    }
+
+    const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
+    const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
+    await gen.createReportDirectory();
+    const reportOut = await gen.generateExecutionReports({
+      executionId: runId,
+      runId,
+      scriptId: run.recordingId || runId,
+      scriptCode,
+      scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
+      status,
+      startTime: new Date(startTime).toISOString(),
+      endTime: new Date().toISOString(),
+      duration: Date.now() - startTime,
+      attempt: run.attemptCount || 1,
+      recordingVersion: executionRequest.recordingVersion || run.recordingVersion || undefined,
+      environmentName: executionRequest.environmentName || undefined,
+      environmentUrl: run.baseUrl || undefined,
+      triggerType: executionRequest.triggerType || run.triggerType || undefined,
+      triggeredBy: executionRequest.triggeredBy || run.triggeredBy || undefined,
+      workerNodeId: WORKER_NODE_ID,
+      parameters: executionRequest.parameters || undefined,
+      outputs,
+      healCount,
+      errorMessage,
+      plannedSteps,
+      results,
+    });
+
+    const pdfPath = reportOut?.pdf?.pdfPath || reportOut?.pdfPath;
+    const jsonPath = reportOut?.json?.jsonPath || reportOut?.jsonPath;
+
+    if (pdfPath && fs.existsSync(pdfPath) && jsonPath && fs.existsSync(jsonPath)) {
+      const outcome = await publishReportArtifacts({
+        pdfPath,
+        jsonPath,
+        runId,
+        attemptId: run.attemptCount || 1,
+        orgId,
+        executionToken,
+        workerApiKey: WORKER_API_KEY,
+        controlPlaneUrl: CONTROL_PLANE_URL,
+        uploadTarget: config.pdfUploadTarget,
+        artifactPolicy: config.artifactPolicy,
+        cleanupDir: reportRootDir,
+        allowedCleanupRoots: [WORKER_REPORTS_BASE_DIR],
+        spoolDir: getDefaultSpoolDir(),
+        requireBothReports: true,
+        isFenced: isAttemptFenced(),
+        checkFenced: isAttemptFenced,
+      });
+      logger.info('Report publication lifecycle completed', {
+        runId,
+        status,
+        retentionMode: outcome.retentionMode,
+        cleanedUp: outcome.cleanedUp,
+        spooled: outcome.spooled,
+        spoolQuotaExceeded: outcome.spoolQuotaExceeded || false,
+      });
+      return outcome;
+    }
+    return { cleanedUp: false };
+  }
+
+  let capturedExecutionRequest = null;
+  let capturedSteps = [];
 
   try {
     if (!run.executionRequest) {
@@ -143,7 +248,9 @@ async function executeRun(claimData) {
     }
 
     const executionRequest = run.executionRequest;
+    capturedExecutionRequest = executionRequest;
     const steps = executionRequest.steps || [];
+    capturedSteps = steps;
     console.log(`[${runId}] Executing ${steps.length} steps via SpecRunner against ${run.baseUrl || 'configured target'}...`);
 
     // Wire live events to callbacks with fencing rejection abortion
@@ -183,8 +290,31 @@ async function executeRun(claimData) {
 
     const totalDuration = Date.now() - startTime;
 
-    if (replayResult.cancelled || callbackClient.cancelled || callbackClient.lastStatus === 409) {
-      console.log(`[${runId}] Run was cancelled or fenced mid-flight. Halting callback finalization.`);
+    if (isAttemptFenced()) {
+      console.log(`[${runId}] Attempt was fenced/superseded mid-flight. Halting callback finalization and skipping publication.`);
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    if (replayResult.cancelled || callbackClient.cancelled) {
+      console.log(`[${runId}] Run was cancelled mid-flight. Generating partial-execution CANCELLED reports.`);
+      try {
+        await generateAndPublishTerminalReports({
+          status: 'CANCELLED',
+          executionRequest,
+          plannedSteps: steps,
+          results: replayResult.results || [],
+          outputs: replayResult.outputs || undefined,
+          healCount: replayResult.healCount || 0,
+        });
+      } catch (cancelReportErr) {
+        logger.warn('Cancelled-run report generation failed; preserving execution directory', {
+          runId,
+          error: cancelReportErr.message,
+        });
+      }
       return;
     }
 
@@ -192,76 +322,21 @@ async function executeRun(claimData) {
       await callbackClient.postOutputs(replayResult.outputs);
     }
 
-    // Generate consolidated PDF report (embedding step screenshots) and upload to Control Plane
     try {
-      const prevLocalStorage = process.env.USE_LOCAL_STORAGE;
-      process.env.USE_LOCAL_STORAGE = 'true';
-      let pdfPath;
-      try {
-        const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
-        const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
-        await gen.createReportDirectory();
-        const pdfOut = await gen.generatePDFReport({
-          executionId: runId,
-          runId,
-          scriptId: run.recordingId || runId,
-          scriptCode,
-          scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
-          status: replayResult.success ? 'PASSED' : 'FAILED',
-          startTime: new Date(startTime).toISOString(),
-          endTime: new Date().toISOString(),
-          duration: totalDuration,
-          environmentName: executionRequest.environmentName || undefined,
-          environmentUrl: run.baseUrl || undefined,
-          outputs: replayResult.outputs || undefined,
-          healCount: replayResult.healCount || 0,
-          userName: WORKER_NODE_ID,
-          results: replayResult.results || [],
-        });
-        pdfPath = typeof pdfOut === 'string' ? pdfOut : pdfOut?.pdfPath;
-      } finally {
-        if (prevLocalStorage === undefined) delete process.env.USE_LOCAL_STORAGE;
-        else process.env.USE_LOCAL_STORAGE = prevLocalStorage;
-      }
-
-      if (pdfPath && fs.existsSync(pdfPath)) {
-        const pdfBytes = fs.readFileSync(pdfPath);
-        if (config.pdfUploadTarget === 'control-plane' || config.pdfUploadTarget === 'both') {
-          const form = new FormData();
-          form.append('kind', 'report');
-          form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), path.basename(pdfPath));
-          const uploadRes = await fetch(`${CONTROL_PLANE_URL}/api/v1/runs/${runId}/artifacts`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${executionToken}`,
-            },
-            body: form,
-          });
-          if (uploadRes.ok) {
-            logger.info('PDF report uploaded to Control Plane', { runId, bytes: pdfBytes.byteLength });
-          } else {
-            const errText = await uploadRes.text().catch(() => '');
-            logger.warn('PDF report upload returned non-OK status', {
-              runId,
-              status: uploadRes.status,
-              detail: errText.slice(0, 300),
-            });
-          }
-        }
-
-        if (config.pdfUploadTarget === 's3' || config.pdfUploadTarget === 'both') {
-          try {
-            const s3 = new S3Helper();
-            const s3Key = `${runId}/${path.basename(pdfPath)}`;
-            const s3Res = await s3.uploadFile(pdfPath, s3Key);
-            logger.info('PDF report archived to S3', { runId, s3Key, url: s3Res.url });
-          } catch (s3Err) {
-            logger.warn('S3 PDF archival failed', { runId, error: s3Err.message });
-          }
-        }
-      }
+      await generateAndPublishTerminalReports({
+        status: replayResult.success ? 'PASSED' : 'FAILED',
+        executionRequest,
+        plannedSteps: steps,
+        results: replayResult.results || [],
+        outputs: replayResult.outputs || undefined,
+        healCount: replayResult.healCount || 0,
+        errorMessage: replayResult.error || undefined,
+      });
     } catch (pdfErr) {
-      console.warn(`[${runId}] PDF report generation/upload failed: ${pdfErr.message}`);
+      logger.warn('Report generation/publication failed; keeping execution outcome independent', {
+        runId,
+        error: pdfErr.message,
+      });
     }
 
     await callbackClient.postComplete(
@@ -279,6 +354,22 @@ async function executeRun(claimData) {
     console.log(`[${runId}] Completed (success: ${replayResult.success}) in ${totalDuration}ms`);
   } catch (err) {
     console.error(`[${runId}] Execution failed: ${err.message}`);
+    const terminalStatus = leaseFenced ? 'TIMED_OUT' : 'ERRORED';
+    try {
+      await generateAndPublishTerminalReports({
+        status: terminalStatus,
+        executionRequest: capturedExecutionRequest || {},
+        plannedSteps: capturedSteps,
+        results: [],
+        errorMessage: err.message,
+      });
+    } catch (errReportErr) {
+      logger.warn('Diagnostic report generation failed after execution crash; keeping execution outcome independent', {
+        runId,
+        error: errReportErr.message,
+      });
+    }
+
     await callbackClient.postError(
       {
         runId,
@@ -303,9 +394,9 @@ async function executeRun(claimData) {
       clearTimeout(safetyDeadlineTimer);
       safetyDeadlineTimer = null;
     }
-    try {
-      fs.rmSync(reportRootDir, { recursive: true, force: true });
-    } catch {}
+    // Never unconditionally delete reportRootDir in finally:
+    // - Production cleans up inside publishReportArtifacts ONLY after verified publication.
+    // - Development retains local PDF, JSON, screenshots & debug artifacts.
   }
 }
 
@@ -323,19 +414,39 @@ async function startWorkerLoop() {
   running = true;
   logger.info('FlowTrace Autonomous Worker started', getMaskedConfigSummary(config));
   await verifyWorkerCredentials();
+  if (!config.artifactPolicy.cleanupAfterPublication) {
+    pruneExpiredDevArtifacts(
+      WORKER_REPORTS_BASE_DIR,
+      config.artifactPolicy.maxDevArtifactAgeHours,
+      { spoolDir: getDefaultSpoolDir() },
+    );
+  }
 
   while (!shouldStop) {
     let claimed = false;
     try {
-      // Flush any pending durable journaled outbox entries
+      // Flush any pending durable journaled outbox entries and report publication spool
       await CallbackJournal.flushAll((msg) => logger.info(msg));
+      await flushPublicationSpool({
+        artifactPolicy: config.artifactPolicy,
+        workerApiKey: WORKER_API_KEY,
+        allowedCleanupRoots: [WORKER_REPORTS_BASE_DIR],
+      });
 
-      const claimResult = await claimWork();
-      if (claimResult && claimResult.claimed && claimResult.run) {
-        claimed = true;
-        activeRunPromise = executeRun(claimResult);
-        await activeRunPromise;
-        activeRunPromise = null;
+      const spoolBytes = getTotalRecoveryBytes(getDefaultSpoolDir());
+      if (spoolBytes >= config.artifactPolicy.maxSpoolBytes) {
+        logger.warn('Publication spool quota reached; applying backpressure before claiming new work', {
+          spoolBytes,
+          maxSpoolBytes: config.artifactPolicy.maxSpoolBytes,
+        });
+      } else {
+        const claimResult = await claimWork();
+        if (claimResult && claimResult.claimed && claimResult.run) {
+          claimed = true;
+          activeRunPromise = executeRun(claimResult);
+          await activeRunPromise;
+          activeRunPromise = null;
+        }
       }
     } catch (err) {
       console.error(`[worker] Polling cycle error: ${err.message}`);

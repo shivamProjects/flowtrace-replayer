@@ -100,6 +100,8 @@ function redactTextSecrets(text, knownSecrets = []) {
   str = str.replace(/(Basic\s+)[A-Za-z0-9+/]+=*/gi, '$1[REDACTED]');
   str = str.replace(/(password\s*[:=]\s*)\S+/gi, '$1[REDACTED]');
   str = str.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b/g, '[REDACTED]');
+  str = str.replace(/\b(?:tok|sk|pk|ghp|glpat)_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]');
+  str = str.replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]');
   if (Array.isArray(knownSecrets) && knownSecrets.length > 0) {
     for (const secret of knownSecrets) {
       if (secret && str.includes(secret)) {
@@ -108,6 +110,16 @@ function redactTextSecrets(text, knownSecrets = []) {
     }
   }
   return str;
+}
+
+function isConservativeSecretStepValue(val) {
+  if (val === null || val === undefined) return false;
+  const s = String(val).trim();
+  if (!s || s === '[REDACTED]') return false;
+  if (/\b(?:secret|password|passwd)\b/i.test(s) || /secretpassword/i.test(s)) return true;
+  if (/^(?:tok|sk|pk|ghp|glpat)_[A-Za-z0-9_-]{8,}$/i.test(s)) return true;
+  if (/^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(s)) return true;
+  return false;
 }
 
 function sanitizeUrl(rawUrl, knownSecrets = []) {
@@ -332,9 +344,12 @@ function buildReportModel(executionData = {}, options = {}) {
       Boolean(s.isSensitive || s.sensitive) ||
       String(s.inputType || s.fieldType || s.targetType || '').toLowerCase() === 'password' ||
       SECRET_KEY_RE.test(stepMetaText) ||
-      (s.value !== undefined && s.value !== null && knownSecrets.includes(String(s.value).trim()));
+      (s.value !== undefined &&
+        s.value !== null &&
+        (knownSecrets.includes(String(s.value).trim()) || isConservativeSecretStepValue(s.value)));
 
     return {
+      stepId: s.stepId || s.id ? String(s.stepId || s.id) : `step-${String(stepNumber).padStart(3, '0')}`,
       stepIndex,
       stepNumber,
       code: String(stepNumber).padStart(3, '0'),
@@ -342,6 +357,7 @@ function buildReportModel(executionData = {}, options = {}) {
       action: s.action || '—',
       description: redactTextSecrets(s.description || s.label || s.action || `Step ${stepNumber}`, knownSecrets),
       target: sanitizeLocator(s.target || s.semanticTarget || null, knownSecrets),
+      targetDetails: s.targetDetails && typeof s.targetDetails === 'object' ? sanitizeRecord(s.targetDetails, 0, knownSecrets) : null,
       phase: s.phase ? String(s.phase) : null,
       status,
       healed,
@@ -353,10 +369,15 @@ function buildReportModel(executionData = {}, options = {}) {
           ? redactTextSecrets(s.healInfo?.strategy || s.healStrategy, knownSecrets)
           : null,
       attempts: Number.isFinite(Number(s.attempts)) ? Number(s.attempts) : null,
+      attemptsDetail: Array.isArray(s.attemptsDetail) ? sanitizeRecord(s.attemptsDetail, 0, knownSecrets) : null,
       errorCategory: s.errorCategory ? String(s.errorCategory) : null,
+      errorCode: s.errorCode ? String(s.errorCode) : null,
+      stack: s.stack ? redactTextSecrets(s.stack, knownSecrets) : null,
       timestamp: s.timestamp ? formatUtcTimestamp(s.timestamp) : null,
+      timestampIso: s.timestamp && !Number.isNaN(new Date(s.timestamp).getTime()) ? new Date(s.timestamp).toISOString() : null,
       durationMs,
       durationLabel: formatDuration(durationMs),
+      isSensitive: isSensitiveField,
       value: isSensitiveField
         ? '[REDACTED]'
         : s.value !== undefined && s.value !== null
@@ -503,30 +524,45 @@ function buildReportModel(executionData = {}, options = {}) {
     ? executionData.auditTrail.map((a) => sanitizeRecord(a, 0, knownSecrets))
     : [];
 
+  const nowIso = new Date().toISOString();
+  const rawStart = executionData.startTime || executionData.executedAt;
+  const rawEnd = executionData.endTime;
+  const startedAtIso = rawStart && !Number.isNaN(new Date(rawStart).getTime()) ? new Date(rawStart).toISOString() : null;
+  const completedAtIso = rawEnd && !Number.isNaN(new Date(rawEnd).getTime()) ? new Date(rawEnd).toISOString() : null;
+
   return {
     reportVersion: 'V2',
     profile: options.profile || 'standard',
-    generatedAt: formatUtcTimestamp(new Date().toISOString()),
+    generatedAt: formatUtcTimestamp(nowIso),
+    generatedAtIso: nowIso,
     run: {
       runId: String(executionData.runId || executionData.executionId || '—'),
       executionId: String(executionData.executionId || executionData.runId || '—'),
       attempt: executionData.attempt !== undefined ? String(executionData.attempt) : '—',
+      attemptNumber: Number.isFinite(Number(executionData.attempt)) ? Number(executionData.attempt) : null,
       status: runStatus,
       suiteName: executionData.suiteName ? redactTextSecrets(executionData.suiteName, knownSecrets) : null,
       flowName: redactTextSecrets(executionData.scriptName || executionData.flowName || 'FlowTrace Execution', knownSecrets),
       flowCode: executionData.scriptCode ? String(executionData.scriptCode) : '—',
       recordingId: executionData.scriptId ? String(executionData.scriptId) : '—',
       recordingVersion: executionData.recordingVersion ? String(executionData.recordingVersion) : '—',
+      environmentId: executionData.environmentId ? String(executionData.environmentId) : null,
       environmentName: executionData.environmentName || executionData.instanceName || '—',
       targetUrl: sanitizeUrl(executionData.environmentUrl || executionData.baseUrl, knownSecrets),
       triggerType: executionData.triggerType ? String(executionData.triggerType) : '—',
       triggeredBy: executionData.triggeredBy || executionData.userName || '—',
       workerNode: executionData.workerNode ? String(executionData.workerNode) : '—',
+      workerOs: executionData.workerOs ? String(executionData.workerOs) : null,
       browser: executionData.browser ? String(executionData.browser) : '—',
       browserVersion: executionData.browserVersion ? String(executionData.browserVersion) : '—',
+      headless: typeof executionData.headless === 'boolean' ? executionData.headless : null,
+      playwrightVersion: executionData.playwrightVersion ? String(executionData.playwrightVersion) : null,
+      replayerVersion: executionData.replayerVersion ? String(executionData.replayerVersion) : null,
       protocolVersion: executionData.protocolVersion ? String(executionData.protocolVersion) : '—',
-      startedAt: formatUtcTimestamp(executionData.startTime || executionData.executedAt),
-      completedAt: formatUtcTimestamp(executionData.endTime),
+      startedAt: formatUtcTimestamp(rawStart),
+      startedAtIso,
+      completedAt: formatUtcTimestamp(rawEnd),
+      completedAtIso,
       completedDateShort: formatShortDate(executionData.endTime || executionData.startTime || executionData.executedAt),
       durationMs,
       durationLabel: formatDuration(durationMs),
@@ -565,8 +601,280 @@ function buildReportModel(executionData = {}, options = {}) {
   };
 }
 
+/**
+ * Build canonical sanitized execution-details.json diagnostics from ReportModel + EvidenceManifest.
+ * Unknown/unprovided values remain null; never embeds base64 screenshot data.
+ */
+function buildExecutionDetailsJson(model, manifest, integrityInfo = {}) {
+  const { JSON_SCHEMA_VERSION, REPORT_GENERATOR_VERSION } = require('./reportConfig');
+  const orNull = (v) => (v === undefined || v === null || v === '—' ? null : v);
+
+  const paramObj = {};
+  for (const p of model.parameters || []) {
+    paramObj[p.key] = p.value;
+  }
+
+  const outputObj = {};
+  for (const [k, v] of model.outputs || []) {
+    outputObj[k] = v;
+  }
+
+  const stepToEv = manifest?.jsonStepToEvidence || manifest?.stepToEvidence;
+  const steps = model.steps.map((s) => {
+    const ev = stepToEv?.get(s.code);
+    const assertions = [];
+    if (s.expected !== null || s.actual !== null) {
+      assertions.push({
+        expected: s.expected,
+        actual: s.actual,
+        passed: s.status === 'passed',
+      });
+    }
+    return {
+      stepId: s.stepId,
+      stepIndex: s.stepIndex,
+      stepNumber: s.stepNumber,
+      phase: s.phase,
+      description: s.description,
+      action: orNull(s.action),
+      status: String(s.status || 'unknown').toUpperCase(),
+      durationMs: s.durationMs,
+      attemptCount: s.attempts,
+      input: {
+        value: s.value,
+        sensitive: s.isSensitive,
+      },
+      target: s.targetDetails || (s.target ? { semanticTarget: s.target } : null),
+      locator: {
+        original: s.originalLocator,
+        resolved: s.recoveredLocator || s.originalLocator,
+        resolutionStrategy: s.healStrategy,
+        healed: s.healed,
+      },
+      attempts: s.attemptsDetail || null,
+      assertions,
+      error: s.error
+        ? {
+            message: s.error,
+            category: s.errorCategory,
+            code: s.errorCode,
+            stack: s.stack,
+          }
+        : null,
+      evidenceIds: ev?.evidenceId ? [ev.evidenceId] : [],
+      evidenceState: ev?.state || null,
+    };
+  });
+
+  const healing = model.healedSteps.map((s) => {
+    const ev = stepToEv?.get(s.code);
+    return {
+      stepId: s.stepId,
+      stepIndex: s.stepIndex,
+      description: s.description,
+      originalLocator: s.originalLocator,
+      recoveredLocator: s.recoveredLocator,
+      strategy: s.healStrategy,
+      attempts: s.attempts,
+      evidenceId: ev?.evidenceId || null,
+    };
+  });
+
+  const errors = [];
+  if (model.run.errorMessage) {
+    errors.push({
+      scope: 'run',
+      stepId: null,
+      category: null,
+      code: null,
+      message: model.run.errorMessage,
+      stack: null,
+    });
+  }
+  for (const f of model.failedSteps) {
+    errors.push({
+      scope: 'step',
+      stepId: f.stepId,
+      stepIndex: f.stepIndex,
+      category: f.errorCategory,
+      code: f.errorCode,
+      message: f.error,
+      stack: f.stack,
+    });
+  }
+
+  const retentionPolicyMode = integrityInfo.artifactPolicy?.mode || 'production';
+  const retainScreenshots = Boolean(integrityInfo.artifactPolicy?.retainScreenshots);
+  const rawEvidenceSource = manifest?.jsonEvidenceItems || manifest?.uniqueImages || [];
+  const evidenceItems = rawEvidenceSource.map((g) => ({
+    evidenceId: g.evidenceId,
+    type: 'SCREENSHOT',
+    mimeType: g.includedInPdf === false ? 'image/png' : 'image/jpeg',
+    sha256: g.originalSha256 || g.sha256 || null,
+    pdfDerivativeSha256: g.includedInPdf === false ? null : (g.pdfDerivativeSha256 || g.sha256 || null),
+    width: g.width || null,
+    height: g.height || null,
+    associatedSteps: (g.associatedSteps || []).map((st) => st.stepNumber),
+    captureState: String(g.state || 'CAPTURED').toUpperCase().replace(/\s+/g, '_'),
+    includedInPdf: g.includedInPdf !== false,
+    standaloneArtifactRetained: retainScreenshots,
+    retentionPolicy: retentionPolicyMode,
+    storageArtifactId: null,
+    remoteVerificationStatus: integrityInfo.remoteVerificationStatus || 'NOT_VERIFIED',
+  }));
+
+  const counts = manifest?.counts || {};
+  const jsonDistinct = counts.jsonDistinctImages ?? counts.distinctImages ?? evidenceItems.length;
+  const jsonStepsWithEv = counts.jsonStepsWithEvidence ?? counts.stepsWithEvidence ?? 0;
+  const jsonDupRefs = counts.jsonDuplicateReferences ?? counts.duplicateReferences ?? 0;
+  const limitations = [];
+  if (orNull(model.run.browserVersion) === null) limitations.push('Browser version was not supplied');
+  if (orNull(model.run.playwrightVersion) === null) limitations.push('Playwright version was not supplied');
+  if (orNull(model.run.workerOs) === null) limitations.push('Worker OS was not supplied');
+  if (orNull(model.run.recordingId) === null) limitations.push('Recording ID was not supplied');
+  if ((counts.missingExpected || 0) > 0) limitations.push(`${counts.missingExpected} expected screenshot capture(s) missing`);
+  if ((counts.unreadable || 0) > 0) limitations.push(`${counts.unreadable} screenshot capture(s) unreadable`);
+
+  return {
+    schemaVersion: JSON_SCHEMA_VERSION,
+    report: {
+      format: 'flowtrace-execution-details',
+      generatorVersion: REPORT_GENERATOR_VERSION,
+      generatedAt: model.generatedAtIso,
+      profile: model.profile,
+    },
+    execution: {
+      runId: orNull(model.run.runId),
+      executionId: orNull(model.run.executionId),
+      attempt: model.run.attemptNumber,
+      status: model.run.status,
+      triggeredBy: orNull(model.run.triggeredBy),
+      triggerType: orNull(model.run.triggerType),
+      startedAt: model.run.startedAtIso,
+      completedAt: model.run.completedAtIso,
+      durationMs: model.run.durationMs,
+    },
+    recording: {
+      id: orNull(model.run.recordingId),
+      code: orNull(model.run.flowCode),
+      name: model.run.flowName,
+      suiteName: model.run.suiteName,
+      version: orNull(model.run.recordingVersion),
+      protocolVersion: orNull(model.run.protocolVersion),
+      plannedStepCount: model.metrics.plannedSteps,
+    },
+    environment: {
+      id: model.run.environmentId,
+      name: orNull(model.run.environmentName),
+      targetUrl: orNull(model.run.targetUrl),
+    },
+    runtime: {
+      workerId: orNull(model.run.workerNode),
+      workerOs: model.run.workerOs,
+      playwrightVersion: model.run.playwrightVersion,
+      replayerVersion: model.run.replayerVersion,
+      browser: {
+        name: orNull(model.run.browser),
+        version: orNull(model.run.browserVersion),
+        headless: model.run.headless,
+      },
+    },
+    summary: {
+      plannedSteps: model.metrics.plannedSteps,
+      executedSteps: model.metrics.executedSteps,
+      passedSteps: model.metrics.passedCount,
+      failedSteps: model.metrics.failedCount,
+      skippedSteps: model.metrics.skippedCount,
+      unexecutedSteps: model.metrics.unexecutedCount,
+      unknownSteps: model.metrics.unknownCount,
+      healedSteps: model.metrics.healedCount,
+      passRate: model.metrics.executedPassRate,
+      executionCoverage: model.metrics.executionCoverage,
+    },
+    performance: {
+      wallClockMs: model.run.durationMs,
+      measuredStepDurationMs: model.run.measuredStepMs,
+      unattributedDurationMs: model.run.unattributedOverheadMs,
+      phases: model.phases.map((p) => ({
+        name: p.name,
+        startStep: p.startStep,
+        endStep: p.endStep,
+        stepCount: p.steps.length,
+        passed: p.passed,
+        failed: p.failed,
+        unexecuted: p.unexecuted,
+        durationMs: p.hasMeasuredDuration ? p.durationMs : null,
+      })),
+    },
+    parameters: paramObj,
+    outputs: outputObj,
+    steps,
+    healing,
+    errors,
+    evidence: {
+      summary: {
+        distinctImages: jsonDistinct,
+        stepsWithEvidence: jsonStepsWithEv,
+        duplicateReferences: jsonDupRefs,
+        missingExpectedCaptures: counts.missingExpected ?? 0,
+        notApplicable: counts.notApplicable ?? 0,
+        excludedFromPdfByProfile: counts.excluded ?? 0,
+        unreadable: counts.unreadable ?? 0,
+        retentionPolicy: retentionPolicyMode,
+        standaloneArtifactsRetained: retainScreenshots,
+      },
+      items: evidenceItems,
+    },
+    auditTrail: model.auditTrail || [],
+    integrity: {
+      algorithm: 'SHA-256',
+      pdfChecksum: integrityInfo.pdfChecksum || null,
+      remoteVerificationStatus: integrityInfo.remoteVerificationStatus || 'NOT_VERIFIED',
+    },
+    limitations,
+  };
+}
+
+function validateExecutionDetailsJson(doc) {
+  const requiredTopKeys = [
+    'schemaVersion',
+    'report',
+    'execution',
+    'recording',
+    'environment',
+    'runtime',
+    'summary',
+    'performance',
+    'parameters',
+    'outputs',
+    'steps',
+    'healing',
+    'errors',
+    'evidence',
+    'auditTrail',
+    'integrity',
+    'limitations',
+  ];
+  if (!doc || typeof doc !== 'object') throw new Error('execution-details.json must be an object');
+  for (const k of requiredTopKeys) {
+    if (!(k in doc)) throw new Error(`execution-details.json missing required key "${k}"`);
+  }
+  if (doc.schemaVersion !== '1.0') throw new Error(`Unsupported schemaVersion "${doc.schemaVersion}"`);
+  if (doc.report?.format !== 'flowtrace-execution-details') throw new Error('Invalid report.format');
+  if (!Array.isArray(doc.steps) || !Array.isArray(doc.healing) || !Array.isArray(doc.errors)) {
+    throw new Error('steps, healing, and errors must be arrays');
+  }
+  const serialized = JSON.stringify(doc);
+  if (serialized.includes('data:image/')) {
+    throw new Error('execution-details.json must not embed base64 screenshot data');
+  }
+  return true;
+}
+
 module.exports = {
   buildReportModel,
+  buildExecutionDetailsJson,
+  validateExecutionDetailsJson,
   reconcilePlannedAndActualSteps,
   normalizeRunStatus,
   sanitizeUrl,

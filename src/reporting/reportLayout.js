@@ -62,7 +62,7 @@ function drawHeader(doc) {
     .stroke();
 }
 
-function drawFooter(doc, pageNum, totalPages, runId = '') {
+function drawFooter(doc, pageNum, totalPages, runId = '', profileLabel = '') {
   const y = PAGE.footerY;
   doc
     .moveTo(PAGE.marginLeft, y - 8)
@@ -71,9 +71,10 @@ function drawFooter(doc, pageNum, totalPages, runId = '') {
     .strokeColor(COLORS.border)
     .stroke();
 
-  const leftText = runId && runId !== '—'
-    ? `Confidential · FlowTrace · Run ${runId}`
-    : 'Confidential · FlowTrace';
+  const parts = ['Confidential · FlowTrace'];
+  if (runId && runId !== '—') parts.push(`Run ${runId}`);
+  if (profileLabel) parts.push(`${profileLabel} Profile`);
+  const leftText = parts.join(' · ');
   doc.font(FONTS.regular).fontSize(8).fillColor(COLORS.textMuted).text(leftText, PAGE.marginLeft, y);
 
   const pageLabel = `${pageNum} / ${totalPages}`;
@@ -244,27 +245,73 @@ function drawKeyValueGrid(doc, pairs, y) {
   return cy;
 }
 
-function drawTable(doc, { columns, rows, keepShortTogether = true, continuationLabel = null }) {
+function measureTableRow(doc, columns, row, rowPadY = 5, groupHeaderH = 22) {
+  if (row.isGroupHeader) return groupHeaderH;
+  let maxTextH = 11;
+  for (const col of columns) {
+    const val = String(row[col.key] ?? '—');
+    doc.font(col.font || FONTS.regular).fontSize(col.fontSize || 8.5);
+    let h = doc.heightOfString(val, { width: col.width - 10 });
+    if (col.subtitleKey && row[col.subtitleKey]) {
+      doc.font(FONTS.regular).fontSize(7.2);
+      h += 2 + doc.heightOfString(String(row[col.subtitleKey]), { width: col.width - 10 });
+    }
+    if (h > maxTextH) maxTextH = h;
+  }
+  return Math.max(20, Math.ceil(maxTextH) + rowPadY * 2);
+}
+
+function measureTableReservation(doc, { columns, rows, keepShortTogether = true }) {
+  const headerH = 20;
+  const maxY = PAGE.height - PAGE.marginBottom;
+  if (!rows || rows.length === 0) return headerH + 20;
+
+  let firstBatchH = headerH + measureTableRow(doc, columns, rows[0]);
+  if (rows[0].isGroupHeader && rows[1]) {
+    firstBatchH += measureTableRow(doc, columns, rows[1]);
+  }
+  if (keepShortTogether && rows.length <= 8) {
+    const totalH = headerH + rows.reduce((acc, r) => acc + measureTableRow(doc, columns, r), 0);
+    if (totalH <= maxY - PAGE.marginTop) {
+      return totalH + 6;
+    }
+  }
+  return firstBatchH + 4;
+}
+
+/**
+ * R41-A: Central keep-with-next section + table renderer.
+ * Sequence: measure heading -> measure subtitle -> measure table reservation ->
+ * reserve combined space -> register destination -> render heading & table.
+ */
+function drawSectionWithTable(doc, { title, subtitle = null, destName = null, bookmarkTitle = null, sectionTracker = null, tableOptions }) {
+  const titleH = measureSectionTitleHeight(doc, title, subtitle);
+  const tableReserveH = measureTableReservation(doc, tableOptions);
+  ensurePageSpace(doc, titleH + tableReserveH);
+
+  if (destName && sectionTracker?.sections) {
+    try {
+      const range = doc.bufferedPageRange();
+      const pageNum = Math.max(1, range?.count || 1);
+      sectionTracker.sections.set(destName, { pageNum, y: doc.y });
+    } catch {
+      // Ignore
+    }
+  }
+  if (bookmarkTitle || destName) {
+    addBookmark(doc, bookmarkTitle || title, destName, doc.y);
+  }
+  drawSectionTitle(doc, title, subtitle, destName, doc.y);
+  return drawTable(doc, { ...tableOptions, skipInitialEnsure: true });
+}
+
+function drawTable(doc, { columns, rows, keepShortTogether = true, continuationLabel = null, skipInitialEnsure = false }) {
   const headerH = 20;
   const rowPadY = 5;
   const groupHeaderH = 22;
   const maxY = PAGE.height - PAGE.marginBottom;
 
-  const measureRow = (row) => {
-    if (row.isGroupHeader) return groupHeaderH;
-    let maxTextH = 11;
-    for (const col of columns) {
-      const val = String(row[col.key] ?? '—');
-      doc.font(col.font || FONTS.regular).fontSize(col.fontSize || 8.5);
-      let h = doc.heightOfString(val, { width: col.width - 10 });
-      if (col.subtitleKey && row[col.subtitleKey]) {
-        doc.font(FONTS.regular).fontSize(7.2);
-        h += 2 + doc.heightOfString(String(row[col.subtitleKey]), { width: col.width - 10 });
-      }
-      if (h > maxTextH) maxTextH = h;
-    }
-    return Math.max(20, Math.ceil(maxTextH) + rowPadY * 2);
-  };
+  const measureRow = (row) => measureTableRow(doc, columns, row, rowPadY, groupHeaderH);
 
   const drawTableHeader = (y) => {
     doc.rect(PAGE.marginLeft, y, PAGE.contentWidth, headerH).fill(COLORS.surface);
@@ -286,26 +333,9 @@ function drawTable(doc, { columns, rows, keepShortTogether = true, continuationL
     return y + headerH;
   };
 
-  // R41: Keep header + first meaningful row (and phase header + first step) together
-  const firstBatchH = (() => {
-    if (rows.length === 0) return headerH + 20;
-    let h = headerH + measureRow(rows[0]);
-    if (rows[0].isGroupHeader && rows[1]) {
-      h += measureRow(rows[1]);
-    }
-    return h;
-  })();
-
-  // R03: Keep short tables together so 1 final row never orphans onto the next page
-  if (keepShortTogether && rows.length > 0 && rows.length <= 8) {
-    const totalH = headerH + rows.reduce((acc, r) => acc + measureRow(r), 0);
-    if (totalH <= maxY - PAGE.marginTop) {
-      ensurePageSpace(doc, totalH + 6);
-    } else {
-      ensurePageSpace(doc, firstBatchH + 4);
-    }
-  } else {
-    ensurePageSpace(doc, firstBatchH + 4);
+  if (!skipInitialEnsure) {
+    const reserveH = measureTableReservation(doc, { columns, rows, keepShortTogether });
+    ensurePageSpace(doc, reserveH);
   }
 
   let y = drawTableHeader(doc.y);
@@ -414,5 +444,7 @@ module.exports = {
   drawKpiRow,
   measureKeyValueGridHeight,
   drawKeyValueGrid,
+  measureTableReservation,
+  drawSectionWithTable,
   drawTable,
 };

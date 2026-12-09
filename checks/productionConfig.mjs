@@ -18,7 +18,22 @@ assert.equal(devCfg.logFormat, 'text');
 assert.equal(devCfg.logLevel, 'debug');
 assert.equal(devCfg.allowLoopbackTargets, true);
 assert.equal(devCfg.pdfUploadTarget, 'control-plane');
+assert.equal(devCfg.artifactPolicy.mode, 'development');
+assert.equal(devCfg.artifactPolicy.retainScreenshots, true);
+assert.equal(devCfg.artifactPolicy.cleanupAfterPublication, false);
 pass('config/development-defaults');
+
+const defaultProdCfg = loadRuntimeConfig({});
+assert.equal(defaultProdCfg.isProduction, true);
+assert.equal(defaultProdCfg.artifactPolicy.mode, 'production');
+assert.equal(defaultProdCfg.artifactPolicy.retainScreenshots, false);
+assert.equal(defaultProdCfg.artifactPolicy.cleanupAfterPublication, true);
+assert.throws(() => loadRuntimeConfig({ NODE_ENV: 'invalid_mode' }), /Invalid environment mode/);
+assert.throws(
+  () => loadRuntimeConfig({ NODE_ENV: 'production', PDF_UPLOAD_TARGET: 'invalid_target' }),
+  /Invalid PDF_UPLOAD_TARGET/,
+);
+pass('config/default-production-and-rejects-invalid-env');
 
 const prodCfg = loadRuntimeConfig({
   NODE_ENV: 'production',

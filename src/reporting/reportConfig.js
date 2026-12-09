@@ -45,6 +45,9 @@ const FONTS = {
   mono: 'Courier',
 };
 
+const JSON_SCHEMA_VERSION = '1.0';
+const REPORT_GENERATOR_VERSION = '2.0';
+
 const PROFILES = {
   compact: {
     name: 'compact',
@@ -52,6 +55,8 @@ const PROFILES = {
     includeAnalysis: true,
     includeParameters: false,
     includeAuditTrail: false,
+    includeRawLocatorsInPdf: false,
+    includeEvidenceHashAppendix: false,
     screenshotMode: 'failures-and-checkpoints',
     screenshotsPerPage: 2,
   },
@@ -60,7 +65,9 @@ const PROFILES = {
     label: 'Standard',
     includeAnalysis: true,
     includeParameters: true,
-    includeAuditTrail: true,
+    includeAuditTrail: false,
+    includeRawLocatorsInPdf: false,
+    includeEvidenceHashAppendix: false,
     screenshotMode: 'all-deduplicated',
     screenshotsPerPage: 2,
   },
@@ -70,6 +77,8 @@ const PROFILES = {
     includeAnalysis: true,
     includeParameters: true,
     includeAuditTrail: true,
+    includeRawLocatorsInPdf: true,
+    includeEvidenceHashAppendix: false,
     screenshotMode: 'all-deduplicated',
     screenshotsPerPage: 2,
   },
@@ -90,6 +99,8 @@ module.exports = {
   PAGE,
   COLORS,
   FONTS,
+  JSON_SCHEMA_VERSION,
+  REPORT_GENERATOR_VERSION,
   PROFILES,
   IMAGE_SETTINGS,
   resolveProfile,

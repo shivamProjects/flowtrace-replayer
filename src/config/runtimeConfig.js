@@ -26,8 +26,28 @@ function parseList(val) {
     .filter(Boolean);
 }
 
+const VALID_ENVS = new Set(['production', 'development', 'test']);
+
+function deriveArtifactPolicy(isProduction) {
+  return {
+    mode: isProduction ? 'production' : 'development',
+    retainScreenshots: !isProduction,
+    retainDebugArtifacts: !isProduction,
+    retainLocalReports: !isProduction,
+    cleanupAfterPublication: isProduction,
+    uploadDebugArtifacts: false,
+    maxSpoolBytes: 256 * 1024 * 1024,
+    maxDevArtifactAgeHours: 72,
+  };
+}
+
 function loadRuntimeConfig(env = process.env) {
-  const nodeEnv = (env.FLOWTRACE_ENV || env.NODE_ENV || 'development').toLowerCase();
+  const nodeEnv = String(env.FLOWTRACE_ENV || env.NODE_ENV || 'production').trim().toLowerCase();
+  if (!VALID_ENVS.has(nodeEnv)) {
+    throw new Error(
+      `Invalid environment mode "${nodeEnv}". Expected "production", "development", or "test".`,
+    );
+  }
   const isProduction = nodeEnv === 'production';
 
   const controlPlaneUrl = (
@@ -38,10 +58,14 @@ function loadRuntimeConfig(env = process.env) {
 
   const allowedOrigins = parseList(env.ALLOWED_ORIGINS || env.CORS_ORIGINS);
 
-  const pdfUploadTarget = (env.PDF_UPLOAD_TARGET || 'control-plane').toLowerCase();
-  const validPdfTarget = ['control-plane', 's3', 'both'].includes(pdfUploadTarget)
-    ? pdfUploadTarget
-    : 'control-plane';
+  const pdfUploadTarget = String(env.PDF_UPLOAD_TARGET || 'control-plane').trim().toLowerCase();
+  const isPdfTargetValid = ['control-plane', 's3', 'both'].includes(pdfUploadTarget);
+  if (!isPdfTargetValid && isProduction) {
+    throw new Error(
+      `Invalid PDF_UPLOAD_TARGET "${pdfUploadTarget}". Expected "control-plane", "s3", or "both".`,
+    );
+  }
+  const validPdfTarget = isPdfTargetValid ? pdfUploadTarget : 'control-plane';
 
   return {
     env: nodeEnv,
@@ -66,6 +90,7 @@ function loadRuntimeConfig(env = process.env) {
     strictDnsResolution: parseBool(env.FLOWTRACE_STRICT_DNS_RESOLUTION, false),
     allowLoopbackTargets: parseBool(env.FLOWTRACE_ALLOW_LOOPBACK_TARGETS, !isProduction),
     maxProxyResponseBytes: parseIntOr(env.FLOWTRACE_MAX_PROXY_RESPONSE_BYTES, 25 * 1024 * 1024),
+    artifactPolicy: deriveArtifactPolicy(isProduction),
   };
 }
 
@@ -110,11 +135,13 @@ function getMaskedConfigSummary(config) {
     strictDnsResolution: config.strictDnsResolution,
     allowLoopbackTargets: config.allowLoopbackTargets,
     maxProxyResponseBytes: config.maxProxyResponseBytes,
+    artifactPolicyMode: config.artifactPolicy?.mode || 'production',
   };
 }
 
 module.exports = {
   loadRuntimeConfig,
+  deriveArtifactPolicy,
   getCorsOptions,
   getMaskedConfigSummary,
 };
