@@ -58,10 +58,14 @@ function loadRuntimeConfig(env = process.env) {
 
   const allowedOrigins = parseList(env.ALLOWED_ORIGINS || env.CORS_ORIGINS);
 
-  const pdfUploadTarget = (env.PDF_UPLOAD_TARGET || 'control-plane').toLowerCase();
-  const validPdfTarget = ['control-plane', 's3', 'both'].includes(pdfUploadTarget)
-    ? pdfUploadTarget
-    : 'control-plane';
+  const pdfUploadTarget = String(env.PDF_UPLOAD_TARGET || 'control-plane').trim().toLowerCase();
+  const isPdfTargetValid = ['control-plane', 's3', 'both'].includes(pdfUploadTarget);
+  if (!isPdfTargetValid && isProduction) {
+    throw new Error(
+      `Invalid PDF_UPLOAD_TARGET "${pdfUploadTarget}". Expected "control-plane", "s3", or "both".`,
+    );
+  }
+  const validPdfTarget = isPdfTargetValid ? pdfUploadTarget : 'control-plane';
 
   return {
     env: nodeEnv,

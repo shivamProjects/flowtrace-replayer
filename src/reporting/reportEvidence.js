@@ -4,6 +4,7 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
 const { PAGE, COLORS, FONTS, IMAGE_SETTINGS } = require('./reportConfig');
@@ -693,7 +694,46 @@ function renderSharedEvidenceIndex(doc, sharedGroups, sectionTracker = null) {
   doc.y = y + 8;
 }
 
-function isSafeAttemptCleanupDir(dirPath) {
+function getDefaultSpoolDir() {
+  return path.join(os.homedir(), '.flowtrace', 'publication-spool');
+}
+
+function getDirSizeBytes(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      total += getDirSizeBytes(full);
+    } else if (entry.isFile()) {
+      try {
+        total += fs.statSync(full).size;
+      } catch {
+        // Ignore transient stat race
+      }
+    }
+  }
+  return total;
+}
+
+function atomicWriteJson(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function writeAttemptMarker(dirPath, { runId, attemptId, orgId }) {
+  if (!dirPath) return;
+  atomicWriteJson(path.join(dirPath, '.flowtrace-attempt.json'), {
+    runId: String(runId || ''),
+    attemptId: String(attemptId ?? ''),
+    orgId: String(orgId || ''),
+    createdAt: new Date().toISOString(),
+  });
+}
+
+function isSafeAttemptCleanupDir(dirPath, expectedAttemptId = null) {
   if (!dirPath) return false;
   const resolved = path.resolve(dirPath);
   const parsed = path.parse(resolved);
@@ -702,7 +742,45 @@ function isSafeAttemptCleanupDir(dirPath) {
   if (!base || base === 'src' || base === 'flowtrace' || base === 'flowtrace-replayer' || base === 'recordings') {
     return false;
   }
+  if (expectedAttemptId != null) {
+    const markerPath = path.join(resolved, '.flowtrace-attempt.json');
+    if (fs.existsSync(markerPath)) {
+      try {
+        const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+        if (String(marker.attemptId) !== String(expectedAttemptId)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
   return true;
+}
+
+function pruneExpiredDevArtifacts(baseDir, maxAgeHours = 72) {
+  if (!baseDir || !fs.existsSync(baseDir)) {
+    return { prunedCount: 0, freedBytes: 0 };
+  }
+  const cutoffMs = Date.now() - Math.max(1, Number(maxAgeHours) || 72) * 3600 * 1000;
+  let prunedCount = 0;
+  let freedBytes = 0;
+  for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dirPath = path.join(baseDir, entry.name);
+    if (!isSafeAttemptCleanupDir(dirPath)) continue;
+    try {
+      const stat = fs.statSync(dirPath);
+      if (stat.mtimeMs < cutoffMs) {
+        freedBytes += getDirSizeBytes(dirPath);
+        fs.rmSync(dirPath, { recursive: true, force: true });
+        prunedCount += 1;
+      }
+    } catch {
+      // Best-effort per directory
+    }
+  }
+  return { prunedCount, freedBytes };
 }
 
 async function uploadSingleArtifact({
@@ -716,13 +794,14 @@ async function uploadSingleArtifact({
   controlPlaneUrl,
   uploadTarget,
   s3Helper,
+  checkFenced = null,
 }) {
   const bytes = fs.readFileSync(filePath);
   const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
   const safeOrg = String(orgId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeRun = String(runId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeAttempt = String(attemptId || 1).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const storageKey = `organizations/${safeOrg}/runs/${safeRun}/attempts/${safeAttempt}/${filename}`;
+  const storageKey = `${safeOrg}/${safeRun}/report/attempts/${safeAttempt}/${filename}`;
 
   const out = {
     sha256,
@@ -732,7 +811,13 @@ async function uploadSingleArtifact({
     s3: null,
     registration: null,
     published: false,
+    fenced: false,
   };
+
+  if (typeof checkFenced === 'function' && checkFenced()) {
+    out.fenced = true;
+    return out;
+  }
 
   let ok = true;
 
@@ -747,10 +832,12 @@ async function uploadSingleArtifact({
         body: form,
       });
       const body = res.ok ? await res.json().catch(() => null) : null;
+      const checksumMatch = !body?.artifact?.sha256 || String(body.artifact.sha256).toLowerCase() === sha256;
       out.controlPlane = {
-        ok: res.ok && Boolean(body?.artifact?.id),
+        ok: res.ok && Boolean(body?.artifact?.id) && checksumMatch,
         status: res.status,
         artifactId: body?.artifact?.id || null,
+        checksumMatch,
       };
       if (!out.controlPlane.ok) ok = false;
     } catch (err) {
@@ -759,16 +846,43 @@ async function uploadSingleArtifact({
     }
   }
 
+  if (typeof checkFenced === 'function' && checkFenced()) {
+    out.fenced = true;
+    out.published = false;
+    return out;
+  }
+
   if (uploadTarget === 's3' || uploadTarget === 'both') {
     try {
       const s3 = s3Helper || new S3Helper();
-      const up = await s3.uploadFile(filePath, storageKey, { contentType });
-      const verified = Boolean(up && (up.etag || up.key));
-      out.s3 = { ok: verified, key: up?.key || storageKey, bucket: up?.bucket || null, etag: up?.etag || null };
-      if (!verified) ok = false;
+      const up = await s3.uploadFile(filePath, storageKey, {
+        contentType,
+        skipFolderPrefix: true,
+      });
+      let checksumOk = Boolean(up && (up.etag || up.key));
+      let remoteSha256 = null;
+      if (checksumOk && typeof s3.verifyObjectChecksum === 'function') {
+        const verify = await s3.verifyObjectChecksum(up?.key || storageKey, sha256);
+        checksumOk = Boolean(verify && verify.ok);
+        remoteSha256 = verify?.remoteSha256 || null;
+      }
+      out.s3 = {
+        ok: checksumOk,
+        key: up?.key || storageKey,
+        bucket: up?.bucket || null,
+        etag: up?.etag || null,
+        remoteSha256,
+      };
+      if (!checksumOk) ok = false;
     } catch (err) {
       out.s3 = { ok: false, error: err.message };
       ok = false;
+    }
+
+    if (typeof checkFenced === 'function' && checkFenced()) {
+      out.fenced = true;
+      out.published = false;
+      return out;
     }
 
     // R38: Register R2-stored report artifact in Control Plane (idempotent metadata registration)
@@ -790,10 +904,13 @@ async function uploadSingleArtifact({
           }),
         });
         const regBody = regRes.ok ? await regRes.json().catch(() => null) : null;
+        const checksumMatch =
+          !regBody?.artifact?.sha256 || String(regBody.artifact.sha256).toLowerCase() === sha256;
         out.registration = {
-          ok: regRes.ok && Boolean(regBody?.artifact?.id),
+          ok: regRes.ok && Boolean(regBody?.artifact?.id) && checksumMatch,
           status: regRes.status,
           artifactId: regBody?.artifact?.id || null,
+          checksumMatch,
         };
         if (!out.registration.ok) ok = false;
       } catch (err) {
@@ -820,35 +937,69 @@ async function publishReportArtifacts({
   cleanupDir = null,
   spoolDir = null,
   isFenced = false,
+  checkFenced = null,
+  requireBothReports = false,
   s3Helper = null,
 }) {
   const validTargets = new Set(['control-plane', 's3', 'both']);
   if (!validTargets.has(uploadTarget)) {
     throw new Error(`Unsupported uploadTarget "${uploadTarget}". Expected control-plane | s3 | both.`);
   }
-  if (isFenced) {
+  const effectiveMode = artifactPolicy?.mode || 'production';
+  if ((uploadTarget === 's3' || uploadTarget === 'both') && effectiveMode === 'production' && (!orgId || orgId === 'default')) {
+    throw new Error('Explicit orgId is required for production S3/R2 report publication.');
+  }
+
+  const fencedNow = () => Boolean(isFenced || (typeof checkFenced === 'function' && checkFenced()));
+  if (fencedNow()) {
     return {
       fenced: true,
       pdf: null,
       json: null,
       cleanedUp: false,
       spooled: false,
-      retentionMode: artifactPolicy?.mode || 'production',
+      retentionMode: effectiveMode,
     };
   }
 
-  const pdfResult = await uploadSingleArtifact({
-    filePath: pdfPath,
-    filename: 'execution-report.pdf',
-    contentType: 'application/pdf',
-    runId,
-    attemptId,
-    orgId,
-    executionToken,
-    controlPlaneUrl,
-    uploadTarget,
-    s3Helper,
-  });
+  if (requireBothReports && (!pdfPath || !jsonPath)) {
+    return {
+      fenced: false,
+      pdf: null,
+      json: null,
+      cleanedUp: false,
+      spooled: false,
+      error: 'Both pdfPath and jsonPath are required when requireBothReports is true.',
+      retentionMode: effectiveMode,
+    };
+  }
+
+  const pdfResult = pdfPath
+    ? await uploadSingleArtifact({
+        filePath: pdfPath,
+        filename: 'execution-report.pdf',
+        contentType: 'application/pdf',
+        runId,
+        attemptId,
+        orgId,
+        executionToken,
+        controlPlaneUrl,
+        uploadTarget,
+        s3Helper,
+        checkFenced: fencedNow,
+      })
+    : null;
+
+  if (fencedNow() || pdfResult?.fenced) {
+    return {
+      fenced: true,
+      pdf: pdfResult,
+      json: null,
+      cleanedUp: false,
+      spooled: false,
+      retentionMode: effectiveMode,
+    };
+  }
 
   const jsonResult = jsonPath
     ? await uploadSingleArtifact({
@@ -862,40 +1013,59 @@ async function publishReportArtifacts({
         controlPlaneUrl,
         uploadTarget,
         s3Helper,
+        checkFenced: fencedNow,
       })
     : null;
 
-  const allSucceeded = pdfResult.published && (!jsonResult || jsonResult.published);
+  if (fencedNow() || jsonResult?.fenced) {
+    return {
+      fenced: true,
+      pdf: pdfResult,
+      json: jsonResult,
+      cleanedUp: false,
+      spooled: false,
+      retentionMode: effectiveMode,
+    };
+  }
+
+  const pdfOk = !pdfPath || Boolean(pdfResult?.published);
+  const jsonOk = requireBothReports ? Boolean(jsonResult?.published) : (!jsonResult || Boolean(jsonResult.published));
+  const allSucceeded = pdfOk && jsonOk;
   const shouldCleanup = artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true;
   let cleanedUp = false;
   let spooled = false;
+  let spoolQuotaExceeded = false;
 
-  if (allSucceeded && shouldCleanup && isSafeAttemptCleanupDir(cleanupDir) && fs.existsSync(cleanupDir)) {
+  if (allSucceeded && shouldCleanup && isSafeAttemptCleanupDir(cleanupDir, attemptId) && fs.existsSync(cleanupDir)) {
     fs.rmSync(cleanupDir, { recursive: true, force: true });
     cleanedUp = true;
-  } else if (!allSucceeded && spoolDir) {
+  } else if (!allSucceeded) {
+    const targetSpoolDir = spoolDir || getDefaultSpoolDir();
     try {
-      fs.mkdirSync(spoolDir, { recursive: true });
-      const spoolFile = path.join(spoolDir, `${String(runId).replace(/[^a-zA-Z0-9_-]/g, '_')}-attempt-${attemptId}.json`);
-      fs.writeFileSync(
-        spoolFile,
-        JSON.stringify(
-          {
-            runId,
-            attemptId,
-            orgId,
-            uploadTarget,
-            pdfPath: pdfResult.published ? null : pdfPath,
-            jsonPath: jsonResult && !jsonResult.published ? jsonPath : null,
-            cleanupDir,
-            createdAt: new Date().toISOString(),
-          },
-          null,
-          2,
-        ),
-        'utf8',
-      );
-      spooled = true;
+      const maxSpoolBytes = artifactPolicy?.maxSpoolBytes || 256 * 1024 * 1024;
+      if (getDirSizeBytes(targetSpoolDir) >= maxSpoolBytes) {
+        spoolQuotaExceeded = true;
+      } else {
+        const spoolFile = path.join(
+          targetSpoolDir,
+          `${String(runId).replace(/[^a-zA-Z0-9_-]/g, '_')}-attempt-${attemptId}.json`,
+        );
+        atomicWriteJson(spoolFile, {
+          runId,
+          attemptId,
+          orgId,
+          uploadTarget,
+          executionToken,
+          controlPlaneUrl,
+          pdfPath: pdfOk ? null : pdfPath,
+          jsonPath: jsonOk ? null : jsonPath,
+          cleanupDir,
+          retryCount: 0,
+          nextRetryAt: new Date(Date.now() + 2000).toISOString(),
+          createdAt: new Date().toISOString(),
+        });
+        spooled = true;
+      }
     } catch {
       // Spool best-effort; cleanupDir remains intact
     }
@@ -903,16 +1073,117 @@ async function publishReportArtifacts({
 
   return {
     fenced: false,
-    sha256: pdfResult.sha256,
-    bytes: pdfResult.bytes,
-    controlPlane: pdfResult.controlPlane,
-    s3: pdfResult.s3,
+    sha256: pdfResult?.sha256 || null,
+    bytes: pdfResult?.bytes || 0,
+    controlPlane: pdfResult?.controlPlane || null,
+    s3: pdfResult?.s3 || null,
     pdf: pdfResult,
     json: jsonResult,
     cleanedUp,
     spooled,
-    retentionMode: artifactPolicy?.mode || 'production',
+    spoolQuotaExceeded,
+    retentionMode: effectiveMode,
   };
+}
+
+async function flushPublicationSpool({
+  spoolDir = null,
+  artifactPolicy = null,
+  s3Helper = null,
+  checkFenced = null,
+  forceRetryNow = false,
+} = {}) {
+  const targetSpoolDir = spoolDir || getDefaultSpoolDir();
+  if (!fs.existsSync(targetSpoolDir)) {
+    return { processed: 0, flushed: 0, deferred: 0, deadLettered: 0 };
+  }
+  const files = fs
+    .readdirSync(targetSpoolDir)
+    .filter((f) => f.endsWith('.json') && !f.endsWith('.deadletter.json'));
+  const shouldCleanup = artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true;
+  let processed = 0;
+  let flushed = 0;
+  let deferred = 0;
+  let deadLettered = 0;
+
+  for (const file of files) {
+    if (typeof checkFenced === 'function' && checkFenced()) break;
+    const fullPath = path.join(targetSpoolDir, file);
+    let entry;
+    try {
+      entry = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!forceRetryNow && entry.nextRetryAt && Date.parse(entry.nextRetryAt) > Date.now()) {
+      deferred += 1;
+      continue;
+    }
+    processed += 1;
+
+    const missingPdf = entry.pdfPath && !fs.existsSync(entry.pdfPath);
+    const missingJson = entry.jsonPath && !fs.existsSync(entry.jsonPath);
+    if (missingPdf || missingJson) {
+      atomicWriteJson(`${fullPath}.deadletter.json`, {
+        ...entry,
+        reason: 'Artifact file missing during spool recovery',
+        deadLetteredAt: new Date().toISOString(),
+      });
+      fs.rmSync(fullPath, { force: true });
+      deadLettered += 1;
+      continue;
+    }
+
+    const res = await publishReportArtifacts({
+      pdfPath: entry.pdfPath || null,
+      jsonPath: entry.jsonPath || null,
+      runId: entry.runId,
+      attemptId: entry.attemptId,
+      orgId: entry.orgId,
+      executionToken: entry.executionToken,
+      controlPlaneUrl: entry.controlPlaneUrl,
+      uploadTarget: entry.uploadTarget || 'control-plane',
+      artifactPolicy: { ...(artifactPolicy || {}), cleanupAfterPublication: false },
+      cleanupDir: null,
+      spoolDir: null,
+      requireBothReports: false,
+      s3Helper,
+      checkFenced,
+    });
+
+    const pdfDone = !entry.pdfPath || Boolean(res.pdf?.published);
+    const jsonDone = !entry.jsonPath || Boolean(res.json?.published);
+    if (!res.fenced && pdfDone && jsonDone) {
+      if (shouldCleanup && isSafeAttemptCleanupDir(entry.cleanupDir, entry.attemptId) && fs.existsSync(entry.cleanupDir)) {
+        fs.rmSync(entry.cleanupDir, { recursive: true, force: true });
+      }
+      fs.rmSync(fullPath, { force: true });
+      flushed += 1;
+    } else {
+      const nextRetryCount = (Number(entry.retryCount) || 0) + 1;
+      if (nextRetryCount >= 20) {
+        atomicWriteJson(`${fullPath}.deadletter.json`, {
+          ...entry,
+          retryCount: nextRetryCount,
+          deadLetteredAt: new Date().toISOString(),
+        });
+        fs.rmSync(fullPath, { force: true });
+        deadLettered += 1;
+      } else {
+        const delayMs = Math.min(300000, 2000 * Math.pow(2, nextRetryCount));
+        atomicWriteJson(fullPath, {
+          ...entry,
+          pdfPath: pdfDone ? null : entry.pdfPath,
+          jsonPath: jsonDone ? null : entry.jsonPath,
+          retryCount: nextRetryCount,
+          nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
+        });
+        deferred += 1;
+      }
+    }
+  }
+
+  return { processed, flushed, deferred, deadLettered };
 }
 
 module.exports = {
@@ -923,4 +1194,9 @@ module.exports = {
   prepareEvidenceManifest,
   renderEvidencePages,
   publishReportArtifacts,
+  flushPublicationSpool,
+  pruneExpiredDevArtifacts,
+  writeAttemptMarker,
+  getDefaultSpoolDir,
+  getDirSizeBytes,
 };

@@ -11,6 +11,9 @@ const {
   resolveContainedScreenshotPath,
   prepareEvidenceManifest,
   publishReportArtifacts,
+  flushPublicationSpool,
+  pruneExpiredDevArtifacts,
+  writeAttemptMarker,
   EVIDENCE_STATES,
 } = require('../src/reporting/reportEvidence');
 const ReportGenerator = require('../src/reporting/reportGenerator');
@@ -487,8 +490,8 @@ try {
     assert.equal(partialPub.cleanedUp, false, 'R38: registration failure blocks cleanup');
     assert.equal(partialPub.spooled, true, 'R38: failed publication writes durable spool');
     assert.equal(fs.existsSync(pubRoot), true);
-    assert.ok(mockS3Keys.includes('organizations/org-9/runs/run-pub-1/attempts/2/execution-report.pdf'));
-    assert.ok(mockS3Keys.includes('organizations/org-9/runs/run-pub-1/attempts/2/execution-details.json'));
+    assert.ok(mockS3Keys.includes('org-9/run-pub-1/report/attempts/2/execution-report.pdf'));
+    assert.ok(mockS3Keys.includes('org-9/run-pub-1/report/attempts/2/execution-details.json'));
 
     // 10b. Development mode + both succeed -> retains local directory
     globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ artifact: { id: 'art-1' } }) });
@@ -509,8 +512,18 @@ try {
     assert.equal(devPub.cleanedUp, false, 'R38: development mode retains local artifacts');
     assert.equal(fs.existsSync(pubRoot), true);
 
-    // 10c. Fenced -> aborts without cleanup
-    const fencedPub = await publishReportArtifacts({
+    // 10b-2. Spool recovery flushes pending entry and cleans up when Control Plane recovers
+    const flushRes = await flushPublicationSpool({
+      spoolDir: spoolRoot,
+      artifactPolicy: { ...prodPolicy, cleanupAfterPublication: false },
+      s3Helper: mockS3,
+      forceRetryNow: true,
+    });
+    assert.equal(flushRes.flushed, 1, 'R38-03: spool recovery flushes spooled publication');
+
+    // 10c. Fenced mid-flight -> aborts without cleanup
+    let calls = 0;
+    const midFencedPub = await publishReportArtifacts({
       pdfPath: pPdf,
       jsonPath: pJson,
       runId: 'run-pub-1',
@@ -521,13 +534,73 @@ try {
       uploadTarget: 's3',
       artifactPolicy: prodPolicy,
       cleanupDir: pubRoot,
-      isFenced: true,
+      checkFenced: () => {
+        calls += 1;
+        return calls > 2;
+      },
       s3Helper: mockS3,
     });
-    assert.equal(fencedPub.fenced, true);
+    assert.equal(midFencedPub.fenced, true, 'R38-05: dynamic checkFenced aborts mid-flight');
+    assert.equal(midFencedPub.cleanedUp, false);
     assert.equal(fs.existsSync(pubRoot), true);
 
-    // 10d. Production mode + both succeed -> cleans up attempt directory
+    // 10c-2. requireBothReports rejects missing jsonPath
+    const missingJsonPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: null,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      requireBothReports: true,
+      s3Helper: mockS3,
+    });
+    assert.equal(missingJsonPub.cleanedUp, false, 'R38-06: requireBothReports fails closed when jsonPath missing');
+
+    // 10c-3. Remote checksum mismatch blocks cleanup
+    const badS3 = {
+      uploadFile: async (fp, key) => ({ key, bucket: 'flowtrace-test', etag: '"abc"' }),
+      verifyObjectChecksum: async () => ({ ok: false, remoteSha256: '0'.repeat(64), bytes: 10 }),
+    };
+    const badVerifyPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: badS3,
+    });
+    assert.equal(badVerifyPub.cleanedUp, false, 'R38-04: checksum mismatch blocks cleanup');
+
+    // 10c-4. Attempt marker mismatch protects concurrent attempt dir
+    writeAttemptMarker(pubRoot, { runId: 'run-pub-1', attemptId: 99, orgId: 'org-9' });
+    const mismatchAttemptPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(mismatchAttemptPub.cleanedUp, false, 'R38-12: attempt marker mismatch prevents cross-attempt cleanup');
+    assert.equal(fs.existsSync(pubRoot), true);
+
+    // 10d. Matching attempt marker + Production mode + both succeed -> cleans up attempt directory
+    writeAttemptMarker(pubRoot, { runId: 'run-pub-1', attemptId: 2, orgId: 'org-9' });
     const prodPub = await publishReportArtifacts({
       pdfPath: pPdf,
       jsonPath: pJson,
@@ -543,6 +616,21 @@ try {
     });
     assert.equal(prodPub.cleanedUp, true, 'R38: production mode deletes attempt dir after verified publication');
     assert.equal(fs.existsSync(pubRoot), false);
+
+    // 10e. 72h dev TTL pruning
+    const devPruneBase = path.join(tmpDir, 'dev-prune');
+    const oldDir = path.join(devPruneBase, 'old-attempt');
+    const freshDir = path.join(devPruneBase, 'fresh-attempt');
+    fs.mkdirSync(oldDir, { recursive: true });
+    fs.mkdirSync(freshDir, { recursive: true });
+    fs.writeFileSync(path.join(oldDir, 'a.txt'), 'old');
+    fs.writeFileSync(path.join(freshDir, 'b.txt'), 'fresh');
+    const oldDate = new Date(Date.now() - 80 * 3600 * 1000);
+    fs.utimesSync(oldDir, oldDate, oldDate);
+    const pruned = pruneExpiredDevArtifacts(devPruneBase, 72);
+    assert.equal(pruned.prunedCount, 1, 'R38-09: prunes expired dev artifact dir');
+    assert.equal(fs.existsSync(oldDir), false);
+    assert.equal(fs.existsSync(freshDir), true);
   } finally {
     globalThis.fetch = origFetch;
   }

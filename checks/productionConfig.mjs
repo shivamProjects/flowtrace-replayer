@@ -29,6 +29,10 @@ assert.equal(defaultProdCfg.artifactPolicy.mode, 'production');
 assert.equal(defaultProdCfg.artifactPolicy.retainScreenshots, false);
 assert.equal(defaultProdCfg.artifactPolicy.cleanupAfterPublication, true);
 assert.throws(() => loadRuntimeConfig({ NODE_ENV: 'invalid_mode' }), /Invalid environment mode/);
+assert.throws(
+  () => loadRuntimeConfig({ NODE_ENV: 'production', PDF_UPLOAD_TARGET: 'invalid_target' }),
+  /Invalid PDF_UPLOAD_TARGET/,
+);
 pass('config/default-production-and-rejects-invalid-env');
 
 const prodCfg = loadRuntimeConfig({

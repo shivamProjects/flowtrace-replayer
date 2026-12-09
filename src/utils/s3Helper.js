@@ -6,6 +6,7 @@
 
 const { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
 const { Upload } = require('@aws-sdk/lib-storage');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const EnvEncryption = require('./envEncryption');
@@ -124,6 +125,35 @@ class S3Helper {
       console.error('[S3Helper] Upload failed:', error.message);
       throw new Error(`S3 upload failed: ${error.message}`);
     }
+  }
+
+  /**
+   * Read back a remote S3/R2 object stream and verify its SHA-256 checksum.
+   * @param {string} s3Key - Exact S3/R2 object key
+   * @param {string} [expectedSha256] - Expected hex SHA-256 checksum
+   * @returns {Promise<{ ok: boolean, remoteSha256: string, bytes: number }>}
+   */
+  async verifyObjectChecksum(s3Key, expectedSha256) {
+    const command = new GetObjectCommand({
+      Bucket: this.bucketName,
+      Key: s3Key,
+    });
+    const response = await this.s3Client.send(command);
+    if (!response || !response.Body) {
+      return { ok: false, remoteSha256: '', bytes: 0 };
+    }
+    const hash = crypto.createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of response.Body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      hash.update(buf);
+    }
+    const remoteSha256 = hash.digest('hex');
+    const ok = expectedSha256
+      ? remoteSha256 === String(expectedSha256).trim().toLowerCase()
+      : true;
+    return { ok, remoteSha256, bytes };
   }
 
   /**

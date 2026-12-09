@@ -16,6 +16,15 @@ const logger = require('../services/logger');
 const { loadRuntimeConfig, getMaskedConfigSummary } = require('../config/runtimeConfig');
 const { CallbackClient } = require('../platform/callbackClient');
 const { CallbackJournal } = require('../platform/callbackJournal');
+const {
+  publishReportArtifacts,
+  flushPublicationSpool,
+  pruneExpiredDevArtifacts,
+  writeAttemptMarker,
+  getDefaultSpoolDir,
+} = require('../reporting/reportEvidence');
+
+const WORKER_REPORTS_BASE_DIR = path.join(os.tmpdir(), 'flowtrace-worker-reports');
 
 const config = loadRuntimeConfig();
 const CONTROL_PLANE_URL = config.controlPlaneUrl;
@@ -134,7 +143,13 @@ async function executeRun(claimData) {
   runSequentialHeartbeats();
 
   const startTime = Date.now();
-  const reportRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-worker-report-'));
+  fs.mkdirSync(WORKER_REPORTS_BASE_DIR, { recursive: true });
+  const reportRootDir = fs.mkdtempSync(path.join(WORKER_REPORTS_BASE_DIR, 'ft-worker-report-'));
+  writeAttemptMarker(reportRootDir, {
+    runId,
+    attemptId: run.attemptCount || 1,
+    orgId: run.organizationId || run.orgId || '',
+  });
   const screenshotDir = path.join(reportRootDir, String(runId));
 
   try {
@@ -185,6 +200,9 @@ async function executeRun(claimData) {
 
     if (replayResult.cancelled || callbackClient.cancelled || callbackClient.lastStatus === 409) {
       console.log(`[${runId}] Run was cancelled or fenced mid-flight. Halting callback finalization.`);
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
       return;
     }
 
@@ -192,14 +210,13 @@ async function executeRun(claimData) {
       await callbackClient.postOutputs(replayResult.outputs);
     }
 
-    // Generate report artifact(s) and publish via centralized artifactPolicy (no global env mutation)
+    // Generate dual report artifacts (PDF + JSON) and publish via centralized artifactPolicy
     let publicationOutcome = { cleanedUp: false };
     try {
-      const { publishReportArtifacts } = require('../reporting/reportEvidence');
       const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
       const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
       await gen.createReportDirectory();
-      const pdfOut = await gen.generatePDFReport({
+      const reportOut = await gen.generateExecutionReports({
         executionId: runId,
         runId,
         scriptId: run.recordingId || runId,
@@ -209,19 +226,26 @@ async function executeRun(claimData) {
         startTime: new Date(startTime).toISOString(),
         endTime: new Date().toISOString(),
         duration: totalDuration,
+        attempt: run.attemptCount || 1,
+        recordingVersion: executionRequest.recordingVersion || run.recordingVersion || undefined,
         environmentName: executionRequest.environmentName || undefined,
         environmentUrl: run.baseUrl || undefined,
+        triggerType: executionRequest.triggerType || run.triggerType || undefined,
+        triggeredBy: executionRequest.triggeredBy || run.triggeredBy || undefined,
+        workerNodeId: WORKER_NODE_ID,
+        parameters: executionRequest.parameters || undefined,
         outputs: replayResult.outputs || undefined,
         healCount: replayResult.healCount || 0,
-        userName: WORKER_NODE_ID,
+        plannedSteps: steps,
         results: replayResult.results || [],
       });
-      const pdfPath = typeof pdfOut === 'string' ? pdfOut : pdfOut?.pdfPath;
+      const pdfPath = reportOut?.pdf?.pdfPath || reportOut?.pdfPath;
+      const jsonPath = reportOut?.json?.jsonPath || reportOut?.jsonPath;
 
-      if (pdfPath && fs.existsSync(pdfPath)) {
-        const spoolDir = path.join(os.tmpdir(), 'flowtrace-publication-spool');
+      if (pdfPath && fs.existsSync(pdfPath) && jsonPath && fs.existsSync(jsonPath)) {
         publicationOutcome = await publishReportArtifacts({
           pdfPath,
+          jsonPath,
           runId,
           attemptId: run.attemptCount || 1,
           orgId: run.organizationId || run.orgId || 'default',
@@ -230,14 +254,17 @@ async function executeRun(claimData) {
           uploadTarget: config.pdfUploadTarget,
           artifactPolicy: config.artifactPolicy,
           cleanupDir: reportRootDir,
-          spoolDir,
+          spoolDir: getDefaultSpoolDir(),
+          requireBothReports: true,
           isFenced: Boolean(callbackClient.cancelled || callbackClient.lastStatus === 409),
+          checkFenced: () => Boolean(callbackClient.cancelled || callbackClient.lastStatus === 409),
         });
         logger.info('Report publication lifecycle completed', {
           runId,
           retentionMode: publicationOutcome.retentionMode,
           cleanedUp: publicationOutcome.cleanedUp,
           spooled: publicationOutcome.spooled,
+          spoolQuotaExceeded: publicationOutcome.spoolQuotaExceeded || false,
         });
       }
     } catch (pdfErr) {
@@ -306,12 +333,16 @@ async function startWorkerLoop() {
   running = true;
   logger.info('FlowTrace Autonomous Worker started', getMaskedConfigSummary(config));
   await verifyWorkerCredentials();
+  if (!config.artifactPolicy.cleanupAfterPublication) {
+    pruneExpiredDevArtifacts(WORKER_REPORTS_BASE_DIR, config.artifactPolicy.maxDevArtifactAgeHours);
+  }
 
   while (!shouldStop) {
     let claimed = false;
     try {
-      // Flush any pending durable journaled outbox entries
+      // Flush any pending durable journaled outbox entries and report publication spool
       await CallbackJournal.flushAll((msg) => logger.info(msg));
+      await flushPublicationSpool({ artifactPolicy: config.artifactPolicy });
 
       const claimResult = await claimWork();
       if (claimResult && claimResult.claimed && claimResult.run) {
