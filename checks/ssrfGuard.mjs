@@ -229,6 +229,17 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (req.url === '/redirect-cookie-auth') {
+    res.writeHead(302, { Location: '/require-cookie', 'set-cookie': 'auth_hop=valid; Path=/; HttpOnly' });
+    res.end();
+    return;
+  }
+  if (req.url === '/require-cookie') {
+    const cookie = req.headers['cookie'] || '';
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ authenticated: cookie.includes('auth_hop=valid'), cookie }));
+    return;
+  }
   if (req.url === '/redirect-308-post') {
     res.writeHead(308, { Location: '/echo-method-body' });
     res.end();
@@ -596,6 +607,10 @@ try {
     (rfcResults.afterCookie.cookie || '').includes('redir_hop=yes'),
     'Expected Set-Cookie from 303 redirect hop to persist in browser cookie jar',
   );
+  const hopCookieAuth = await capPage.evaluate(async (o) => {
+    return fetch(`${o}/redirect-cookie-auth`, { method: 'POST', body: 'user=test' }).then((r) => r.json());
+  }, origin);
+  assert.equal(hopCookieAuth.authenticated, true, 'Expected Set-Cookie from 302 hop to be forwarded to next hop');
   pass('playwright/final-02-rfc9110-redirect-methods-and-cookies');
 
   await capContext.close();

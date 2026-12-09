@@ -485,6 +485,39 @@ function extractSetCookies(headers: Headers): string[] {
   return single ? [single] : [];
 }
 
+function mergeRedirectCookies(
+  existingCookie: string | undefined,
+  setCookies: string[],
+  fromUrl: string,
+  toUrl: string,
+): string | undefined {
+  const fromOrigin = new URL(fromUrl);
+  const toOrigin = new URL(toUrl);
+  if (fromOrigin.origin !== toOrigin.origin) {
+    return undefined;
+  }
+  const jar = new Map<string, string>();
+  if (existingCookie) {
+    for (const part of existingCookie.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) {
+        jar.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+      }
+    }
+  }
+  for (const raw of setCookies) {
+    const nv = raw.split(';', 1)[0];
+    const idx = nv.indexOf('=');
+    if (idx > 0) {
+      jar.set(nv.slice(0, idx).trim(), nv.slice(idx + 1).trim());
+    }
+  }
+  if (jar.size === 0) return undefined;
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 function buildFulfillHeaders(
   headers: Headers,
   bodyLength: number,
@@ -717,7 +750,17 @@ export async function installSsrfContextGuard(
           currentPostData = undefined;
         }
 
+        const hopSetCookies = extractSetCookies(res.headers);
         currentHeaders = buildRedirectHeaders(currentHeaders, currentUrl, resolvedLocation, downgradedToGet);
+        const mergedCookie = mergeRedirectCookies(
+          currentHeaders['cookie'],
+          hopSetCookies,
+          currentUrl,
+          resolvedLocation,
+        );
+        if (mergedCookie) {
+          currentHeaders['cookie'] = mergedCookie;
+        }
         currentUrl = resolvedLocation;
         res = await fetchBoundedResponse(
           currentUrl,
