@@ -19,11 +19,13 @@ import http from 'http';
 import assert from 'assert';
 import { createRequire } from 'module';
 
-const require = createRequire(import.meta.url);
-const { CallbackJournal, OUTBOX_DIR } = require('../src/platform/callbackJournal.js');
-
 const testOutboxDir = path.join(os.tmpdir(), `flowtrace-journal-test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+const previousOutboxDir = process.env.FLOWTRACE_OUTBOX_DIR;
 process.env.FLOWTRACE_OUTBOX_DIR = testOutboxDir;
+
+const require = createRequire(import.meta.url);
+const { CallbackJournal, getOutboxDir } = require('../src/platform/callbackJournal.js');
+assert.strictEqual(getOutboxDir(), testOutboxDir, 'Journal checks must run in isolated temporary outbox directory');
 
 let server;
 let serverPort;
@@ -202,6 +204,11 @@ async function runJournalChecks() {
   } finally {
     await stopMockServer();
     cleanupOutbox();
+    if (previousOutboxDir === undefined) {
+      delete process.env.FLOWTRACE_OUTBOX_DIR;
+    } else {
+      process.env.FLOWTRACE_OUTBOX_DIR = previousOutboxDir;
+    }
   }
 }
 
