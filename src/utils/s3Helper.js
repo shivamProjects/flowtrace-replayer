@@ -12,28 +12,34 @@ const EnvEncryption = require('./envEncryption');
 
 class S3Helper {
   constructor() {
-    // Get and decrypt AWS credentials from environment
-    this.region = EnvEncryption.getEnv('AWS_REGION') || 'us-east-1';
-    this.accessKeyId = EnvEncryption.getEnv('AWS_ACCESS_KEY_ID');
-    this.secretAccessKey = EnvEncryption.getEnv('AWS_SECRET_ACCESS_KEY');
-    this.bucketName = EnvEncryption.getEnv('AWS_S3_BUCKET_NAME');
+    this.endpoint = EnvEncryption.getEnv('AWS_S3_ENDPOINT') || EnvEncryption.getEnv('S3_ENDPOINT') || EnvEncryption.getEnv('R2_ENDPOINT') || null;
+    this.region = EnvEncryption.getEnv('AWS_REGION') || (this.endpoint ? 'auto' : 'us-east-1');
+    this.accessKeyId = EnvEncryption.getEnv('AWS_ACCESS_KEY_ID') || EnvEncryption.getEnv('R2_ACCESS_KEY_ID');
+    this.secretAccessKey = EnvEncryption.getEnv('AWS_SECRET_ACCESS_KEY') || EnvEncryption.getEnv('R2_SECRET_ACCESS_KEY');
+    this.bucketName = EnvEncryption.getEnv('AWS_S3_BUCKET_NAME') || EnvEncryption.getEnv('R2_BUCKET_NAME');
     this.s3Folder = EnvEncryption.getEnv('AWS_S3_FOLDER') || 'reports';
 
     // Validate required credentials
     if (!this.accessKeyId || !this.secretAccessKey || !this.bucketName) {
-      throw new Error('Missing AWS S3 configuration. Please check your .env file and encrypt credentials.');
+      throw new Error('Missing S3/R2 configuration. Set AWS_*/R2_* credentials and bucket name.');
     }
 
-    // Initialize S3 client
-    this.s3Client = new S3Client({
+    const clientConfig = {
       region: this.region,
       credentials: {
         accessKeyId: this.accessKeyId,
         secretAccessKey: this.secretAccessKey,
       },
-    });
+    };
+    if (this.endpoint) {
+      clientConfig.endpoint = this.endpoint;
+      clientConfig.forcePathStyle = true;
+    }
 
-    console.log(`[S3Helper] Initialized - Bucket: ${this.bucketName}, Region: ${this.region}`);
+    // Initialize S3/R2 client
+    this.s3Client = new S3Client(clientConfig);
+
+    console.log(`[S3Helper] Initialized - Bucket: ${this.bucketName}, Region: ${this.region}${this.endpoint ? `, Endpoint: ${this.endpoint}` : ''}`);
   }
 
   /**
@@ -93,7 +99,9 @@ class S3Helper {
       // Execute upload
       const result = await upload.done();
 
-      const s3Url = `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
+      const s3Url = this.endpoint
+        ? `${this.endpoint.replace(/\/+$/, '')}/${this.bucketName}/${s3Key}`
+        : `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
 
       console.log(`[S3Helper] Upload successful: ${s3Url}`);
 
@@ -144,7 +152,9 @@ class S3Helper {
 
       const result = await this.s3Client.send(command);
 
-      const s3Url = `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
+      const s3Url = this.endpoint
+        ? `${this.endpoint.replace(/\/+$/, '')}/${this.bucketName}/${s3Key}`
+        : `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
 
       console.log(`[S3Helper] Upload successful: ${s3Url}`);
 

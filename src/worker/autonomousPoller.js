@@ -213,6 +213,9 @@ async function executeRun(claimData) {
           duration: totalDuration,
           environmentName: executionRequest.environmentName || undefined,
           environmentUrl: run.baseUrl || undefined,
+          outputs: replayResult.outputs || undefined,
+          healCount: replayResult.healCount || 0,
+          userName: WORKER_NODE_ID,
           results: replayResult.results || [],
         });
         pdfPath = typeof pdfOut === 'string' ? pdfOut : pdfOut?.pdfPath;
