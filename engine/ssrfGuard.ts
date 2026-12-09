@@ -407,6 +407,7 @@ export async function validateExecutionUrlWithDns(
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const NON_NETWORK_SCHEMES = new Set(['about:', 'blob:', 'data:']);
+const MAX_REDIRECT_HOPS = 10;
 
 /**
  * Installs a context-wide Playwright `context.route` SSRF guard covering:
@@ -458,33 +459,57 @@ export async function installSsrfContextGuard(
     }
 
     try {
-      const response = await route.fetch({ maxRedirects: 0 });
-      const status = response.status();
-      if (REDIRECT_STATUSES.has(status)) {
+      let currentUrl = requestUrl;
+      let currentMethod = request.method();
+      let response = await route.fetch({ maxRedirects: 0 });
+
+      for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
+        const status = response.status();
+        if (!REDIRECT_STATUSES.has(status)) {
+          await route.fulfill({ response }).catch(() => {});
+          return;
+        }
+
         const headers = response.headers();
         const location = headers['location'];
-        if (location) {
-          let resolvedLocation: string;
-          try {
-            resolvedLocation = new URL(location, requestUrl).toString();
-          } catch {
-            await blockRoute(route, location, 'Unparseable redirect Location URL', true);
-            return;
-          }
-          try {
-            await validateExecutionUrlWithDns(resolvedLocation, options);
-          } catch (err: any) {
-            await blockRoute(
-              route,
-              resolvedLocation,
-              err?.message || 'Redirect target blocked by SSRF policy',
-              true,
-            );
-            return;
-          }
+        if (!location) {
+          await route.fulfill({ response }).catch(() => {});
+          return;
         }
+
+        let resolvedLocation: string;
+        try {
+          resolvedLocation = new URL(location, currentUrl).toString();
+        } catch {
+          await blockRoute(route, location, 'Unparseable redirect Location URL', true);
+          return;
+        }
+
+        try {
+          await validateExecutionUrlWithDns(resolvedLocation, options);
+        } catch (err: any) {
+          await blockRoute(
+            route,
+            resolvedLocation,
+            err?.message || 'Redirect target blocked by SSRF policy',
+            true,
+          );
+          return;
+        }
+
+        // Preserve method for 307/308; downgrade to GET for 301/302/303 per RFC 9110.
+        if (status === 301 || status === 302 || status === 303) {
+          currentMethod = currentMethod === 'HEAD' ? 'HEAD' : 'GET';
+        }
+        currentUrl = resolvedLocation;
+        response = await route.fetch({
+          url: currentUrl,
+          method: currentMethod,
+          maxRedirects: 0,
+        });
       }
-      await route.fulfill({ response }).catch(() => {});
+
+      await blockRoute(route, currentUrl, `Exceeded max redirect hops (${MAX_REDIRECT_HOPS})`, true);
     } catch {
       // Upstream connection failure/reset (e.g. unreachable host) — let Playwright fail naturally.
       await route.abort('failed').catch(() => {});
