@@ -425,6 +425,128 @@ try {
   assert.equal(compactNoParamsText.includes('SuperSecretPassword!'), false, 'R39-A: SuperSecretPassword! must be redacted in Compact without scriptParameters');
   assert.equal(compactNoParamsText.includes('MyRawPass987'), false, 'R39-A: inputType=password must be redacted in Compact');
   pass('reportV2/R39-A-R46-A-R47-A-compact-no-params-omitted-and-full-hash');
+
+  // 10. R38: Compact JSON independence + R2/Control Plane dual publication, spooling, fencing & env retention
+  const compactDual = await dualGen.generateExecutionReports({
+    executionId: 'exec-dual',
+    runId: 'run-compact-json',
+    scriptCode: 'COMP-01',
+    scriptName: 'Compact JSON Completeness',
+    status: 'PASSED',
+    results: Array.from({ length: 6 }, (_, i) => ({
+      stepIndex: i,
+      action: 'click',
+      description: `Step ${i + 1}`,
+      status: 'passed',
+      durationMs: 100,
+      screenshotFile: 'd0.png',
+    })),
+  }, { profile: 'compact' });
+  assert.equal(compactDual.json.diagnostics.evidence.items.length, 1, 'R38: Compact JSON retains captured evidence even when PDF omits middle steps');
+  assert.equal(compactDual.json.diagnostics.evidence.summary.stepsWithEvidence, 6);
+  assert.ok(/^[0-9a-f]{64}$/.test(compactDual.json.diagnostics.evidence.items[0].sha256));
+
+  const pubRoot = path.join(tmpDir, 'attempt-pub-1');
+  const spoolRoot = path.join(tmpDir, 'spool');
+  fs.mkdirSync(pubRoot, { recursive: true });
+  const pPdf = path.join(pubRoot, 'execution-report.pdf');
+  const pJson = path.join(pubRoot, 'execution-details.json');
+  fs.writeFileSync(pPdf, '%PDF-1.3\n%%EOF');
+  fs.writeFileSync(pJson, JSON.stringify({ schemaVersion: '1.0' }));
+
+  const { loadRuntimeConfig } = require('../src/config/runtimeConfig');
+  const prodPolicy = loadRuntimeConfig({ NODE_ENV: 'production' }).artifactPolicy;
+  const devPolicy = loadRuntimeConfig({ NODE_ENV: 'development' }).artifactPolicy;
+
+  const mockS3Keys = [];
+  const mockS3 = {
+    async uploadFile(_fp, key) {
+      mockS3Keys.push(key);
+      return { key, bucket: 'flowtrace-test', etag: '"abc123"' };
+    },
+  };
+
+  // 10a. Partial failure (R2 upload succeeds, Control Plane registration fails) -> retains local dir & spools
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => null });
+    const partialPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      spoolDir: spoolRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(partialPub.cleanedUp, false, 'R38: registration failure blocks cleanup');
+    assert.equal(partialPub.spooled, true, 'R38: failed publication writes durable spool');
+    assert.equal(fs.existsSync(pubRoot), true);
+    assert.ok(mockS3Keys.includes('organizations/org-9/runs/run-pub-1/attempts/2/execution-report.pdf'));
+    assert.ok(mockS3Keys.includes('organizations/org-9/runs/run-pub-1/attempts/2/execution-details.json'));
+
+    // 10b. Development mode + both succeed -> retains local directory
+    globalThis.fetch = async () => ({ ok: true, status: 201, json: async () => ({ artifact: { id: 'art-1' } }) });
+    const devPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: devPolicy,
+      cleanupDir: pubRoot,
+      spoolDir: spoolRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(devPub.cleanedUp, false, 'R38: development mode retains local artifacts');
+    assert.equal(fs.existsSync(pubRoot), true);
+
+    // 10c. Fenced -> aborts without cleanup
+    const fencedPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      isFenced: true,
+      s3Helper: mockS3,
+    });
+    assert.equal(fencedPub.fenced, true);
+    assert.equal(fs.existsSync(pubRoot), true);
+
+    // 10d. Production mode + both succeed -> cleans up attempt directory
+    const prodPub = await publishReportArtifacts({
+      pdfPath: pPdf,
+      jsonPath: pJson,
+      runId: 'run-pub-1',
+      attemptId: 2,
+      orgId: 'org-9',
+      executionToken: 'tok',
+      controlPlaneUrl: 'http://127.0.0.1:1',
+      uploadTarget: 's3',
+      artifactPolicy: prodPolicy,
+      cleanupDir: pubRoot,
+      s3Helper: mockS3,
+    });
+    assert.equal(prodPub.cleanedUp, true, 'R38: production mode deletes attempt dir after verified publication');
+    assert.equal(fs.existsSync(pubRoot), false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  pass('reportV2/R38-compact-json-r2-registration-spool-fencing-and-env-cleanup');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

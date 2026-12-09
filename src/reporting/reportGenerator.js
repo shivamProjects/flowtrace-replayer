@@ -2231,9 +2231,13 @@ class ReportGenerator {
     const fileName = `${runId}-${this.executionId}-${scriptCode}-details-${timestamp}.json`;
     const jsonPath = options.jsonOutputPath || options.outputPath || path.join(this.executionReportDir, fileName);
 
+    const { loadRuntimeConfig } = require("../config/runtimeConfig");
+    const artifactPolicy = options.artifactPolicy || loadRuntimeConfig().artifactPolicy;
+
     const diagnostics = buildExecutionDetailsJson(model, manifest, {
       pdfChecksum: options.pdfChecksum || null,
       remoteVerificationStatus: options.remoteVerificationStatus || "NOT_VERIFIED",
+      artifactPolicy,
     });
     validateExecutionDetailsJson(diagnostics);
 

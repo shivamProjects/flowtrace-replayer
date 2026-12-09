@@ -192,76 +192,59 @@ async function executeRun(claimData) {
       await callbackClient.postOutputs(replayResult.outputs);
     }
 
-    // Generate consolidated PDF report (embedding step screenshots) and upload to Control Plane
+    // Generate report artifact(s) and publish via centralized artifactPolicy (no global env mutation)
+    let publicationOutcome = { cleanedUp: false };
     try {
-      const prevLocalStorage = process.env.USE_LOCAL_STORAGE;
-      process.env.USE_LOCAL_STORAGE = 'true';
-      let pdfPath;
-      try {
-        const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
-        const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
-        await gen.createReportDirectory();
-        const pdfOut = await gen.generatePDFReport({
-          executionId: runId,
-          runId,
-          scriptId: run.recordingId || runId,
-          scriptCode,
-          scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
-          status: replayResult.success ? 'PASSED' : 'FAILED',
-          startTime: new Date(startTime).toISOString(),
-          endTime: new Date().toISOString(),
-          duration: totalDuration,
-          environmentName: executionRequest.environmentName || undefined,
-          environmentUrl: run.baseUrl || undefined,
-          outputs: replayResult.outputs || undefined,
-          healCount: replayResult.healCount || 0,
-          userName: WORKER_NODE_ID,
-          results: replayResult.results || [],
-        });
-        pdfPath = typeof pdfOut === 'string' ? pdfOut : pdfOut?.pdfPath;
-      } finally {
-        if (prevLocalStorage === undefined) delete process.env.USE_LOCAL_STORAGE;
-        else process.env.USE_LOCAL_STORAGE = prevLocalStorage;
-      }
+      const { publishReportArtifacts } = require('../reporting/reportEvidence');
+      const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
+      const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
+      await gen.createReportDirectory();
+      const pdfOut = await gen.generatePDFReport({
+        executionId: runId,
+        runId,
+        scriptId: run.recordingId || runId,
+        scriptCode,
+        scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
+        status: replayResult.success ? 'PASSED' : 'FAILED',
+        startTime: new Date(startTime).toISOString(),
+        endTime: new Date().toISOString(),
+        duration: totalDuration,
+        environmentName: executionRequest.environmentName || undefined,
+        environmentUrl: run.baseUrl || undefined,
+        outputs: replayResult.outputs || undefined,
+        healCount: replayResult.healCount || 0,
+        userName: WORKER_NODE_ID,
+        results: replayResult.results || [],
+      });
+      const pdfPath = typeof pdfOut === 'string' ? pdfOut : pdfOut?.pdfPath;
 
       if (pdfPath && fs.existsSync(pdfPath)) {
-        const pdfBytes = fs.readFileSync(pdfPath);
-        if (config.pdfUploadTarget === 'control-plane' || config.pdfUploadTarget === 'both') {
-          const form = new FormData();
-          form.append('kind', 'report');
-          form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), path.basename(pdfPath));
-          const uploadRes = await fetch(`${CONTROL_PLANE_URL}/api/v1/runs/${runId}/artifacts`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${executionToken}`,
-            },
-            body: form,
-          });
-          if (uploadRes.ok) {
-            logger.info('PDF report uploaded to Control Plane', { runId, bytes: pdfBytes.byteLength });
-          } else {
-            const errText = await uploadRes.text().catch(() => '');
-            logger.warn('PDF report upload returned non-OK status', {
-              runId,
-              status: uploadRes.status,
-              detail: errText.slice(0, 300),
-            });
-          }
-        }
-
-        if (config.pdfUploadTarget === 's3' || config.pdfUploadTarget === 'both') {
-          try {
-            const s3 = new S3Helper();
-            const s3Key = `${runId}/${path.basename(pdfPath)}`;
-            const s3Res = await s3.uploadFile(pdfPath, s3Key);
-            logger.info('PDF report archived to S3', { runId, s3Key, url: s3Res.url });
-          } catch (s3Err) {
-            logger.warn('S3 PDF archival failed', { runId, error: s3Err.message });
-          }
-        }
+        const spoolDir = path.join(os.tmpdir(), 'flowtrace-publication-spool');
+        publicationOutcome = await publishReportArtifacts({
+          pdfPath,
+          runId,
+          attemptId: run.attemptCount || 1,
+          orgId: run.organizationId || run.orgId || 'default',
+          executionToken,
+          controlPlaneUrl: CONTROL_PLANE_URL,
+          uploadTarget: config.pdfUploadTarget,
+          artifactPolicy: config.artifactPolicy,
+          cleanupDir: reportRootDir,
+          spoolDir,
+          isFenced: Boolean(callbackClient.cancelled || callbackClient.lastStatus === 409),
+        });
+        logger.info('Report publication lifecycle completed', {
+          runId,
+          retentionMode: publicationOutcome.retentionMode,
+          cleanedUp: publicationOutcome.cleanedUp,
+          spooled: publicationOutcome.spooled,
+        });
       }
     } catch (pdfErr) {
-      console.warn(`[${runId}] PDF report generation/upload failed: ${pdfErr.message}`);
+      logger.warn('Report generation/publication failed; keeping execution outcome independent', {
+        runId,
+        error: pdfErr.message,
+      });
     }
 
     await callbackClient.postComplete(
@@ -303,9 +286,9 @@ async function executeRun(claimData) {
       clearTimeout(safetyDeadlineTimer);
       safetyDeadlineTimer = null;
     }
-    try {
-      fs.rmSync(reportRootDir, { recursive: true, force: true });
-    } catch {}
+    // Never unconditionally delete reportRootDir in finally:
+    // - Production cleans up inside publishReportArtifacts ONLY after verified publication.
+    // - Development retains local PDF, JSON, screenshots & debug artifacts.
   }
 }
 

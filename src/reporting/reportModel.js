@@ -619,7 +619,7 @@ function buildExecutionDetailsJson(model, manifest, integrityInfo = {}) {
     outputObj[k] = v;
   }
 
-  const stepToEv = manifest?.stepToEvidence;
+  const stepToEv = manifest?.jsonStepToEvidence || manifest?.stepToEvidence;
   const steps = model.steps.map((s) => {
     const ev = stepToEv?.get(s.code);
     const assertions = [];
@@ -703,22 +703,30 @@ function buildExecutionDetailsJson(model, manifest, integrityInfo = {}) {
     });
   }
 
-  const evidenceItems = (manifest?.uniqueImages || []).map((g) => ({
+  const retentionPolicyMode = integrityInfo.artifactPolicy?.mode || 'production';
+  const retainScreenshots = Boolean(integrityInfo.artifactPolicy?.retainScreenshots);
+  const rawEvidenceSource = manifest?.jsonEvidenceItems || manifest?.uniqueImages || [];
+  const evidenceItems = rawEvidenceSource.map((g) => ({
     evidenceId: g.evidenceId,
     type: 'SCREENSHOT',
-    mimeType: 'image/jpeg',
+    mimeType: g.includedInPdf === false ? 'image/png' : 'image/jpeg',
     sha256: g.originalSha256 || g.sha256 || null,
-    pdfDerivativeSha256: g.pdfDerivativeSha256 || g.sha256 || null,
+    pdfDerivativeSha256: g.includedInPdf === false ? null : (g.pdfDerivativeSha256 || g.sha256 || null),
     width: g.width || null,
     height: g.height || null,
     associatedSteps: (g.associatedSteps || []).map((st) => st.stepNumber),
     captureState: String(g.state || 'CAPTURED').toUpperCase().replace(/\s+/g, '_'),
-    includedInPdf: true,
+    includedInPdf: g.includedInPdf !== false,
+    standaloneArtifactRetained: retainScreenshots,
+    retentionPolicy: retentionPolicyMode,
     storageArtifactId: null,
     remoteVerificationStatus: integrityInfo.remoteVerificationStatus || 'NOT_VERIFIED',
   }));
 
   const counts = manifest?.counts || {};
+  const jsonDistinct = counts.jsonDistinctImages ?? counts.distinctImages ?? evidenceItems.length;
+  const jsonStepsWithEv = counts.jsonStepsWithEvidence ?? counts.stepsWithEvidence ?? 0;
+  const jsonDupRefs = counts.jsonDuplicateReferences ?? counts.duplicateReferences ?? 0;
   const limitations = [];
   if (orNull(model.run.browserVersion) === null) limitations.push('Browser version was not supplied');
   if (orNull(model.run.playwrightVersion) === null) limitations.push('Playwright version was not supplied');
@@ -805,13 +813,15 @@ function buildExecutionDetailsJson(model, manifest, integrityInfo = {}) {
     errors,
     evidence: {
       summary: {
-        distinctImages: counts.distinctImages ?? 0,
-        stepsWithEvidence: counts.stepsWithEvidence ?? 0,
-        duplicateReferences: counts.duplicateReferences ?? 0,
+        distinctImages: jsonDistinct,
+        stepsWithEvidence: jsonStepsWithEv,
+        duplicateReferences: jsonDupRefs,
         missingExpectedCaptures: counts.missingExpected ?? 0,
         notApplicable: counts.notApplicable ?? 0,
-        excludedByProfile: counts.excluded ?? 0,
+        excludedFromPdfByProfile: counts.excluded ?? 0,
         unreadable: counts.unreadable ?? 0,
+        retentionPolicy: retentionPolicyMode,
+        standaloneArtifactsRetained: retainScreenshots,
       },
       items: evidenceItems,
     },

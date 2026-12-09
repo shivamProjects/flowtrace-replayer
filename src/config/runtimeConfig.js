@@ -26,8 +26,28 @@ function parseList(val) {
     .filter(Boolean);
 }
 
+const VALID_ENVS = new Set(['production', 'development', 'test']);
+
+function deriveArtifactPolicy(isProduction) {
+  return {
+    mode: isProduction ? 'production' : 'development',
+    retainScreenshots: !isProduction,
+    retainDebugArtifacts: !isProduction,
+    retainLocalReports: !isProduction,
+    cleanupAfterPublication: isProduction,
+    uploadDebugArtifacts: false,
+    maxSpoolBytes: 256 * 1024 * 1024,
+    maxDevArtifactAgeHours: 72,
+  };
+}
+
 function loadRuntimeConfig(env = process.env) {
-  const nodeEnv = (env.FLOWTRACE_ENV || env.NODE_ENV || 'development').toLowerCase();
+  const nodeEnv = String(env.FLOWTRACE_ENV || env.NODE_ENV || 'production').trim().toLowerCase();
+  if (!VALID_ENVS.has(nodeEnv)) {
+    throw new Error(
+      `Invalid environment mode "${nodeEnv}". Expected "production", "development", or "test".`,
+    );
+  }
   const isProduction = nodeEnv === 'production';
 
   const controlPlaneUrl = (
@@ -66,6 +86,7 @@ function loadRuntimeConfig(env = process.env) {
     strictDnsResolution: parseBool(env.FLOWTRACE_STRICT_DNS_RESOLUTION, false),
     allowLoopbackTargets: parseBool(env.FLOWTRACE_ALLOW_LOOPBACK_TARGETS, !isProduction),
     maxProxyResponseBytes: parseIntOr(env.FLOWTRACE_MAX_PROXY_RESPONSE_BYTES, 25 * 1024 * 1024),
+    artifactPolicy: deriveArtifactPolicy(isProduction),
   };
 }
 
@@ -110,11 +131,13 @@ function getMaskedConfigSummary(config) {
     strictDnsResolution: config.strictDnsResolution,
     allowLoopbackTargets: config.allowLoopbackTargets,
     maxProxyResponseBytes: config.maxProxyResponseBytes,
+    artifactPolicyMode: config.artifactPolicy?.mode || 'production',
   };
 }
 
 module.exports = {
   loadRuntimeConfig,
+  deriveArtifactPolicy,
   getCorsOptions,
   getMaskedConfigSummary,
 };

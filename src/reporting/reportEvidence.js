@@ -133,6 +133,8 @@ function highestSeverity(steps) {
 async function prepareEvidenceManifest(model, screenshotDir, profile) {
   const includedSet = selectStepIdsForProfile(model, profile);
   const hashToGroup = new Map();
+  const jsonHashToGroup = new Map();
+  const jsonStepToEvidence = new Map();
   const entries = [];
   let evidenceSeq = 1;
 
@@ -145,6 +147,10 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         state: EVIDENCE_STATES.NOT_APPLICABLE,
         missing: false,
       });
+      jsonStepToEvidence.set(step.code, {
+        evidenceId: null,
+        state: EVIDENCE_STATES.NOT_APPLICABLE,
+      });
       continue;
     }
 
@@ -156,6 +162,50 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         state: EVIDENCE_STATES.EXCLUDED,
         missing: false,
       });
+
+      // Decouple JSON diagnostics from PDF profile: still hash & record captured evidence for JSON
+      const excludedContained = resolveContainedScreenshotPath(screenshotDir, step.screenshotFile);
+      if (excludedContained.ok) {
+        try {
+          const rawBytes = fs.readFileSync(excludedContained.path);
+          const rawSha = crypto.createHash('sha256').update(rawBytes).digest('hex');
+          let jGroup = jsonHashToGroup.get(rawSha);
+          if (jGroup) {
+            jGroup.associatedSteps.push(step);
+          } else {
+            const evidenceId = `E-${String(evidenceSeq).padStart(3, '0')}`;
+            evidenceSeq += 1;
+            jGroup = {
+              evidenceId,
+              originalSha256: rawSha,
+              pdfDerivativeSha256: null,
+              width: null,
+              height: null,
+              associatedSteps: [step],
+              state: EVIDENCE_STATES.CAPTURED,
+              includedInPdf: false,
+            };
+            jsonHashToGroup.set(rawSha, jGroup);
+          }
+          jsonStepToEvidence.set(step.code, {
+            evidenceId: jGroup.evidenceId,
+            state: EVIDENCE_STATES.CAPTURED,
+          });
+        } catch {
+          jsonStepToEvidence.set(step.code, {
+            evidenceId: null,
+            state: EVIDENCE_STATES.UNREADABLE,
+          });
+        }
+      } else {
+        jsonStepToEvidence.set(step.code, {
+          evidenceId: null,
+          state:
+            excludedContained.reason === 'not_found' || excludedContained.reason === 'missing_path'
+              ? EVIDENCE_STATES.MISSING_EXPECTED
+              : EVIDENCE_STATES.UNREADABLE,
+        });
+      }
       continue;
     }
 
@@ -173,6 +223,7 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         missing: true,
         reason: contained.reason,
       });
+      jsonStepToEvidence.set(step.code, { evidenceId: null, state });
       continue;
     }
 
@@ -183,6 +234,10 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
       if (group) {
         group.associatedSteps.push(step);
         group.severity = highestSeverity(group.associatedSteps);
+        const jGroup = jsonHashToGroup.get(rawSha);
+        if (jGroup && !jGroup.associatedSteps.includes(step)) {
+          jGroup.associatedSteps.push(step);
+        }
         entries.push({
           evidenceId: group.evidenceId,
           destName: group.destName,
@@ -190,6 +245,10 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
           state: EVIDENCE_STATES.SHARED,
           missing: false,
           dedupedOf: group.evidenceId,
+        });
+        jsonStepToEvidence.set(step.code, {
+          evidenceId: group.evidenceId,
+          state: EVIDENCE_STATES.SHARED,
         });
       } else {
         const encoded = await encodeScreenshot(contained.path, rawBytes, rawSha);
@@ -201,10 +260,16 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
             state: EVIDENCE_STATES.UNREADABLE,
             missing: true,
           });
+          jsonStepToEvidence.set(step.code, {
+            evidenceId: null,
+            state: EVIDENCE_STATES.UNREADABLE,
+          });
           continue;
         }
-        const evidenceId = `E-${String(evidenceSeq).padStart(3, '0')}`;
-        evidenceSeq += 1;
+        const existingJsonGroup = jsonHashToGroup.get(rawSha);
+        const evidenceId = existingJsonGroup?.evidenceId || `E-${String(evidenceSeq).padStart(3, '0')}`;
+        if (!existingJsonGroup) evidenceSeq += 1;
+
         // R45: Target-area crop disabled by default until capture coordinate mapping is verified
         const enableTargetCrop = profile?.enableTargetCrop === true;
         const targetCrop =
@@ -230,6 +295,31 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         };
         hashToGroup.set(rawSha, group);
         entries.push(group);
+
+        if (existingJsonGroup) {
+          existingJsonGroup.includedInPdf = true;
+          existingJsonGroup.pdfDerivativeSha256 = encoded.sha256;
+          existingJsonGroup.width = encoded.width;
+          existingJsonGroup.height = encoded.height;
+          if (!existingJsonGroup.associatedSteps.includes(step)) {
+            existingJsonGroup.associatedSteps.push(step);
+          }
+        } else {
+          jsonHashToGroup.set(rawSha, {
+            evidenceId,
+            originalSha256: rawSha,
+            pdfDerivativeSha256: encoded.sha256,
+            width: encoded.width,
+            height: encoded.height,
+            associatedSteps: [step],
+            state: EVIDENCE_STATES.CAPTURED,
+            includedInPdf: true,
+          });
+        }
+        jsonStepToEvidence.set(step.code, {
+          evidenceId,
+          state: EVIDENCE_STATES.CAPTURED,
+        });
       }
     } catch {
       entries.push({
@@ -239,6 +329,10 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         state: EVIDENCE_STATES.UNREADABLE,
         missing: true,
       });
+      jsonStepToEvidence.set(step.code, {
+        evidenceId: null,
+        state: EVIDENCE_STATES.UNREADABLE,
+      });
     }
   }
 
@@ -247,6 +341,10 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
     const diff = rank(a.severity) - rank(b.severity);
     return diff !== 0 ? diff : a.step.stepIndex - b.step.stepIndex;
   });
+
+  const jsonEvidenceItems = Array.from(jsonHashToGroup.values()).sort(
+    (a, b) => a.associatedSteps[0].stepIndex - b.associatedSteps[0].stepIndex,
+  );
 
   const missingOrUnreadable = entries.filter((e) => e.missing);
   const stepToEvidence = new Map();
@@ -264,15 +362,24 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
   ).length;
   const duplicateReferences = Math.max(0, stepsWithEvidence - distinctImages);
 
+  const jsonStepsWithEvidence = Array.from(jsonStepToEvidence.values()).filter(
+    (e) => e.state === EVIDENCE_STATES.CAPTURED || e.state === EVIDENCE_STATES.SHARED,
+  ).length;
+
   return {
     entries,
     uniqueImages: uniqueGroups,
+    jsonEvidenceItems,
+    jsonStepToEvidence,
     missingOrUnreadable,
     stepToEvidence,
     counts: {
       distinctImages,
       stepsWithEvidence,
       duplicateReferences,
+      jsonDistinctImages: jsonEvidenceItems.length,
+      jsonStepsWithEvidence,
+      jsonDuplicateReferences: Math.max(0, jsonStepsWithEvidence - jsonEvidenceItems.length),
       missingExpected: entries.filter((e) => e.state === EVIDENCE_STATES.MISSING_EXPECTED).length,
       notApplicable: entries.filter((e) => e.state === EVIDENCE_STATES.NOT_APPLICABLE).length,
       excluded: entries.filter((e) => e.state === EVIDENCE_STATES.EXCLUDED).length,
@@ -586,66 +693,226 @@ function renderSharedEvidenceIndex(doc, sharedGroups, sectionTracker = null) {
   doc.y = y + 8;
 }
 
-async function publishReportArtifacts({
-  pdfPath,
+function isSafeAttemptCleanupDir(dirPath) {
+  if (!dirPath) return false;
+  const resolved = path.resolve(dirPath);
+  const parsed = path.parse(resolved);
+  if (resolved === parsed.root) return false;
+  const base = path.basename(resolved).toLowerCase();
+  if (!base || base === 'src' || base === 'flowtrace' || base === 'flowtrace-replayer' || base === 'recordings') {
+    return false;
+  }
+  return true;
+}
+
+async function uploadSingleArtifact({
+  filePath,
+  filename,
+  contentType,
   runId,
+  attemptId,
+  orgId,
   executionToken,
   controlPlaneUrl,
-  uploadTarget = 'control-plane',
-  cleanupDir = null,
+  uploadTarget,
+  s3Helper,
 }) {
-  const validTargets = new Set(['control-plane', 's3', 'both']);
-  if (!validTargets.has(uploadTarget)) {
-    throw new Error(`Unsupported uploadTarget "${uploadTarget}". Expected control-plane | s3 | both.`);
-  }
+  const bytes = fs.readFileSync(filePath);
+  const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  const safeOrg = String(orgId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeRun = String(runId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeAttempt = String(attemptId || 1).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const storageKey = `organizations/${safeOrg}/runs/${safeRun}/attempts/${safeAttempt}/${filename}`;
 
-  const pdfBytes = fs.readFileSync(pdfPath);
-  const sha256 = crypto.createHash('sha256').update(pdfBytes).digest('hex');
-  const results = { sha256, bytes: pdfBytes.byteLength, controlPlane: null, s3: null, cleanedUp: false };
+  const out = {
+    sha256,
+    bytes: bytes.byteLength,
+    storageKey,
+    controlPlane: null,
+    s3: null,
+    registration: null,
+    published: false,
+  };
 
-  let allSucceeded = true;
+  let ok = true;
 
   if (uploadTarget === 'control-plane' || uploadTarget === 'both') {
     try {
       const form = new FormData();
       form.append('kind', 'report');
-      form.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), path.basename(pdfPath));
+      form.append('file', new Blob([bytes], { type: contentType }), filename);
       const res = await fetch(`${controlPlaneUrl}/api/v1/runs/${runId}/artifacts`, {
         method: 'POST',
         headers: { authorization: `Bearer ${executionToken}` },
         body: form,
       });
       const body = res.ok ? await res.json().catch(() => null) : null;
-      results.controlPlane = {
+      out.controlPlane = {
         ok: res.ok && Boolean(body?.artifact?.id),
         status: res.status,
         artifactId: body?.artifact?.id || null,
       };
-      if (!results.controlPlane.ok) allSucceeded = false;
+      if (!out.controlPlane.ok) ok = false;
     } catch (err) {
-      results.controlPlane = { ok: false, error: err.message };
-      allSucceeded = false;
+      out.controlPlane = { ok: false, error: err.message };
+      ok = false;
     }
   }
 
   if (uploadTarget === 's3' || uploadTarget === 'both') {
     try {
-      const s3 = new S3Helper();
-      const s3Key = `${runId}/${path.basename(pdfPath)}`;
-      const up = await s3.uploadFile(pdfPath, s3Key, { contentType: 'application/pdf' });
-      results.s3 = { ok: true, key: up.key, bucket: up.bucket, etag: up.etag };
+      const s3 = s3Helper || new S3Helper();
+      const up = await s3.uploadFile(filePath, storageKey, { contentType });
+      const verified = Boolean(up && (up.etag || up.key));
+      out.s3 = { ok: verified, key: up?.key || storageKey, bucket: up?.bucket || null, etag: up?.etag || null };
+      if (!verified) ok = false;
     } catch (err) {
-      results.s3 = { ok: false, error: err.message };
-      allSucceeded = false;
+      out.s3 = { ok: false, error: err.message };
+      ok = false;
+    }
+
+    // R38: Register R2-stored report artifact in Control Plane (idempotent metadata registration)
+    if (uploadTarget === 's3' && ok) {
+      try {
+        const regRes = await fetch(`${controlPlaneUrl}/api/v1/runs/${runId}/artifacts`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${executionToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            kind: 'report',
+            storageKey,
+            filename,
+            mimeType: contentType,
+            bytes: bytes.byteLength,
+            sha256,
+          }),
+        });
+        const regBody = regRes.ok ? await regRes.json().catch(() => null) : null;
+        out.registration = {
+          ok: regRes.ok && Boolean(regBody?.artifact?.id),
+          status: regRes.status,
+          artifactId: regBody?.artifact?.id || null,
+        };
+        if (!out.registration.ok) ok = false;
+      } catch (err) {
+        out.registration = { ok: false, error: err.message };
+        ok = false;
+      }
     }
   }
 
-  if (allSucceeded && cleanupDir && fs.existsSync(cleanupDir)) {
-    fs.rmSync(cleanupDir, { recursive: true, force: true });
-    results.cleanedUp = true;
+  out.published = ok;
+  return out;
+}
+
+async function publishReportArtifacts({
+  pdfPath,
+  jsonPath = null,
+  runId,
+  attemptId = 1,
+  orgId = 'default',
+  executionToken,
+  controlPlaneUrl,
+  uploadTarget = 'control-plane',
+  artifactPolicy = null,
+  cleanupDir = null,
+  spoolDir = null,
+  isFenced = false,
+  s3Helper = null,
+}) {
+  const validTargets = new Set(['control-plane', 's3', 'both']);
+  if (!validTargets.has(uploadTarget)) {
+    throw new Error(`Unsupported uploadTarget "${uploadTarget}". Expected control-plane | s3 | both.`);
+  }
+  if (isFenced) {
+    return {
+      fenced: true,
+      pdf: null,
+      json: null,
+      cleanedUp: false,
+      spooled: false,
+      retentionMode: artifactPolicy?.mode || 'production',
+    };
   }
 
-  return results;
+  const pdfResult = await uploadSingleArtifact({
+    filePath: pdfPath,
+    filename: 'execution-report.pdf',
+    contentType: 'application/pdf',
+    runId,
+    attemptId,
+    orgId,
+    executionToken,
+    controlPlaneUrl,
+    uploadTarget,
+    s3Helper,
+  });
+
+  const jsonResult = jsonPath
+    ? await uploadSingleArtifact({
+        filePath: jsonPath,
+        filename: 'execution-details.json',
+        contentType: 'application/json',
+        runId,
+        attemptId,
+        orgId,
+        executionToken,
+        controlPlaneUrl,
+        uploadTarget,
+        s3Helper,
+      })
+    : null;
+
+  const allSucceeded = pdfResult.published && (!jsonResult || jsonResult.published);
+  const shouldCleanup = artifactPolicy ? Boolean(artifactPolicy.cleanupAfterPublication) : true;
+  let cleanedUp = false;
+  let spooled = false;
+
+  if (allSucceeded && shouldCleanup && isSafeAttemptCleanupDir(cleanupDir) && fs.existsSync(cleanupDir)) {
+    fs.rmSync(cleanupDir, { recursive: true, force: true });
+    cleanedUp = true;
+  } else if (!allSucceeded && spoolDir) {
+    try {
+      fs.mkdirSync(spoolDir, { recursive: true });
+      const spoolFile = path.join(spoolDir, `${String(runId).replace(/[^a-zA-Z0-9_-]/g, '_')}-attempt-${attemptId}.json`);
+      fs.writeFileSync(
+        spoolFile,
+        JSON.stringify(
+          {
+            runId,
+            attemptId,
+            orgId,
+            uploadTarget,
+            pdfPath: pdfResult.published ? null : pdfPath,
+            jsonPath: jsonResult && !jsonResult.published ? jsonPath : null,
+            cleanupDir,
+            createdAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      spooled = true;
+    } catch {
+      // Spool best-effort; cleanupDir remains intact
+    }
+  }
+
+  return {
+    fenced: false,
+    sha256: pdfResult.sha256,
+    bytes: pdfResult.bytes,
+    controlPlane: pdfResult.controlPlane,
+    s3: pdfResult.s3,
+    pdf: pdfResult,
+    json: jsonResult,
+    cleanedUp,
+    spooled,
+    retentionMode: artifactPolicy?.mode || 'production',
+  };
 }
 
 module.exports = {
