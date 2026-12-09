@@ -13,6 +13,7 @@
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -184,6 +185,8 @@ pass('dns/enotfound-respects-FLOWTRACE_STRICT_DNS_RESOLUTION');
 
 // ── 4. Real Playwright BrowserContext Execution-Boundary Tests ────────────
 
+let chunkedBytesSent = 0;
+
 const server = http.createServer((req, res) => {
   if (req.url === '/ok') {
     res.writeHead(200, { 'content-type': 'text/html' });
@@ -219,6 +222,49 @@ const server = http.createServer((req, res) => {
   if (req.url === '/redirect-307-post') {
     res.writeHead(307, { Location: '/echo-method-body' });
     res.end();
+    return;
+  }
+  if (req.url === '/redirect-303-put') {
+    res.writeHead(303, { Location: '/echo-method-body', 'set-cookie': 'redir_hop=yes; Path=/' });
+    res.end();
+    return;
+  }
+  if (req.url === '/redirect-308-post') {
+    res.writeHead(308, { Location: '/echo-method-body' });
+    res.end();
+    return;
+  }
+  if (req.url === '/redirect-oversized-body') {
+    res.writeHead(302, { Location: '/ok', 'content-type': 'text/plain' });
+    res.end(Buffer.alloc(2 * 1024 * 1024, 'R'));
+    return;
+  }
+  if (req.url === '/chunked-oversized') {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    const chunk = Buffer.alloc(128 * 1024, 'C');
+    let sent = 0;
+    const timer = setInterval(() => {
+      if (res.destroyed || res.writableEnded || sent >= 20 * 1024 * 1024) {
+        clearInterval(timer);
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      sent += chunk.length;
+      chunkedBytesSent += chunk.length;
+      res.write(chunk);
+    }, 5);
+    res.on('close', () => clearInterval(timer));
+    return;
+  }
+  if (req.url === '/gzip-oversized') {
+    const raw = Buffer.alloc(2 * 1024 * 1024, 'Z');
+    const gz = zlib.gzipSync(raw);
+    res.writeHead(200, {
+      'content-type': 'text/plain',
+      'content-encoding': 'gzip',
+      'content-length': String(gz.length), // compressed size is tiny (~2 KB), decompressed is 2 MiB!
+    });
+    res.end(gz);
     return;
   }
   if (req.url === '/echo-method-body') {
@@ -487,6 +533,71 @@ try {
     capEvents.some((e) => e.url.includes('/large-payload') && e.reason.includes('exceeded limit')),
     'Expected oversized response > maxResponseBytes to be aborted',
   );
+
+  // FINAL-01: chunked stream without Content-Length aborts mid-download well before 20 MiB
+  capEvents.length = 0;
+  chunkedBytesSent = 0;
+  await assert.rejects(() => capPage.evaluate(async (o) => fetch(`${o}/chunked-oversized`), origin));
+  assert.ok(
+    capEvents.some((e) => e.url.includes('/chunked-oversized') && e.reason.includes('exceeded limit')),
+    'Expected chunked oversized stream to abort',
+  );
+  assert.ok(
+    chunkedBytesSent < 5 * 1024 * 1024,
+    `Expected chunked stream to abort mid-download (< 5 MiB), actually sent ${chunkedBytesSent} bytes`,
+  );
+  pass('playwright/final-01-chunked-stream-aborts-mid-download');
+
+  // FINAL-01: gzip response with tiny compressed Content-Length (~2 KB) but 2 MiB decompressed body aborts
+  capEvents.length = 0;
+  await assert.rejects(() => capPage.evaluate(async (o) => fetch(`${o}/gzip-oversized`), origin));
+  assert.ok(
+    capEvents.some((e) => e.url.includes('/gzip-oversized') && e.reason.includes('exceeded limit')),
+    'Expected gzip-decompressed oversized stream to abort',
+  );
+  pass('playwright/final-01-gzip-decompressed-limit-enforced');
+
+  // FINAL-01: oversized 302 redirect response body aborts before following
+  capEvents.length = 0;
+  await assert.rejects(() => capPage.evaluate(async (o) => fetch(`${o}/redirect-oversized-body`), origin));
+  assert.ok(
+    capEvents.some((e) => e.url.includes('/redirect-oversized-body') && e.reason.includes('exceeded limit')),
+    'Expected oversized redirect response body to abort',
+  );
+  pass('playwright/final-01-oversized-redirect-body-aborts');
+
+  // FINAL-02: RFC 9110 method semantics (302 PUT stays PUT, 303 PUT->GET, 308 POST stays POST) + redirect Set-Cookie
+  const rfcResults = await capPage.evaluate(async (o) => {
+    const r302Put = await fetch(`${o}/redirect-302-post`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ step: '302-put' }),
+    }).then((r) => r.json());
+    const r303Put = await fetch(`${o}/redirect-303-put`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ step: '303-put' }),
+    }).then((r) => r.json());
+    const r308Post = await fetch(`${o}/redirect-308-post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ step: '308-post' }),
+    }).then((r) => r.json());
+    const afterCookie = await fetch(`${o}/echo-method-body`).then((r) => r.json());
+    return { r302Put, r303Put, r308Post, afterCookie };
+  }, origin);
+  assert.equal(rfcResults.r302Put.method, 'PUT');
+  assert.equal(rfcResults.r302Put.body, JSON.stringify({ step: '302-put' }));
+  assert.equal(rfcResults.r303Put.method, 'GET');
+  assert.equal(rfcResults.r303Put.body, '');
+  assert.equal(rfcResults.r308Post.method, 'POST');
+  assert.equal(rfcResults.r308Post.body, JSON.stringify({ step: '308-post' }));
+  assert.ok(
+    (rfcResults.afterCookie.cookie || '').includes('redir_hop=yes'),
+    'Expected Set-Cookie from 303 redirect hop to persist in browser cookie jar',
+  );
+  pass('playwright/final-02-rfc9110-redirect-methods-and-cookies');
+
   await capContext.close();
   await new Promise((resolve) => crossServer.close(resolve));
   pass('playwright/max-response-bytes-bounds-proxy-memory');

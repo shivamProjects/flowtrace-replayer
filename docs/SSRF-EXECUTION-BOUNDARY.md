@@ -17,8 +17,8 @@
 2. **Context-wide interception (`engine/main.ts` -> `installSsrfContextGuard`)**:
    - Registers `context.route('**/*', ...)` before the first navigation, covering the main page, popups/new tabs, iframes, and all subresources.
    - Runs `validateExecutionUrlWithDns(request.url())` (DNS resolution enabled by default at execution time).
-   - Uses `await route.fetch({ maxRedirects: 0 })` and inspects `301`/`302`/`303`/`307`/`308` `Location` headers via `validateExecutionUrlWithDns(resolvedLocation)` **before** Chromium follows any redirect hop (including multi-hop redirect chains).
-   - Preserves HTTP method, request body, custom headers, and `Set-Cookie` / response headers via `route.fulfill({ response })`.
+   - Uses bounded streaming `fetch(..., { redirect: 'manual', signal })` (`fetchBoundedResponse`) with `AbortController` + `ReadableStream` byte counting (`FLOWTRACE_MAX_PROXY_RESPONSE_BYTES`, default `25 MiB`) so oversized chunked, compressed, mislabeled `Content-Length`, or redirect responses abort mid-download before buffering.
+   - Inspects `301`/`302`/`303`/`307`/`308` `Location` headers via `validateExecutionUrlWithDns(resolvedLocation)` **before** following any redirect hop (up to 10 hops), strips sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `X-API-Key`) on cross-origin redirects, forwards `Set-Cookie` headers, and applies RFC 9110 method semantics (`301`/`302`: `POST -> GET` only; `303`: non-`GET`/`HEAD` `-> GET`; `307`/`308`: method & body preserved).
 
 ## 3. Environment Variables
 
@@ -29,10 +29,12 @@
 | `FLOWTRACE_ALLOWED_TARGET_HOSTS` | `""` | Comma-separated host allowlist overriding `FLOWTRACE_BLOCK_PRIVATE_TARGETS=true`. |
 | `FLOWTRACE_ENFORCE_DNS_SSRF_CHECK` | `true` (in replayer) | Performs `dns.lookup(..., { all: true })` before each request/redirect. |
 | `FLOWTRACE_STRICT_DNS_RESOLUTION` | `false` | When `'true'`, `ENOTFOUND` / DNS errors fail closed (`SsrfPolicyError`); when `'false'`, split-horizon hostnames are left to Chromium's resolver. |
+| `FLOWTRACE_MAX_PROXY_RESPONSE_BYTES` | `26214400` (`25 MiB`) | Maximum streamed response bytes (post-decompression) before aborting mid-download. |
 
 ## 4. Known Trade-offs & Mandatory Production Egress Controls
 
-- **Large-response buffering**: `route.fetch({ maxRedirects: 0 })` + `route.fulfill({ response })` buffers responses in Node.js memory before fulfilling to Chromium (verified up to 2 MB in `checks/ssrfGuard.mjs`). Very large file downloads (hundreds of MB) should not be routed through unstreamed memory buffering if added in future workflows.
+- **Buffered `route.fulfill` handoff & container memory limits**: While `fetchBoundedResponse` aborts oversized downloads mid-stream at `FLOWTRACE_MAX_PROXY_RESPONSE_BYTES` (`25 MiB`), responses up to that cap are still held in Node.js memory for `route.fulfill(...)`. Production worker containers must enforce hard process/container memory limits (e.g., `--max-old-space-size` and cgroup/Pod memory limits) alongside `FLOWTRACE_MAX_PROXY_RESPONSE_BYTES`.
+- **Playwright `route.fulfill` redirect trade-off**: Because Playwright's `context.route` does not re-intercept subsequent hops triggered by `route.fulfill({ status: 302 })`, `installSsrfContextGuard` validates and resolves redirects internally across up to 10 hops to guarantee every hop is SSRF-checked. As a result, Chromium's `page.url()` reflects the initial request URL on top-level redirects unless the page navigates client-side.
 - **Defense-in-depth infrastructure controls (Required for Production)**:
   - **Host/VPC Firewall**: Block `169.254.169.254/32` and `fd00:ec2::254/128` at the worker container/VPC egress firewall.
   - **Cloud Instance Metadata**: Require **IMDSv2** with `HttpPutResponseHopLimit=1` so containerized workers cannot reach host IMDS even if an OS-level bypass existed.

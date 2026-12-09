@@ -417,6 +417,43 @@ const SENSITIVE_REDIRECT_HEADERS = new Set([
   'proxy-authorization',
   'x-api-key',
 ]);
+const HOP_BY_HOP_REQUEST_HEADERS = new Set([
+  'connection',
+  'content-length',
+  'host',
+  'keep-alive',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+const STRIPPED_RESPONSE_HEADERS = new Set([
+  'connection',
+  'content-encoding',
+  'content-length',
+  'keep-alive',
+  'transfer-encoding',
+]);
+
+class ResponseSizeLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ResponseSizeLimitError';
+  }
+}
+
+function buildUpstreamHeaders(rawHeaders: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = k.toLowerCase();
+    if (lower.startsWith(':') || HOP_BY_HOP_REQUEST_HEADERS.has(lower)) {
+      continue;
+    }
+    out[lower] = v;
+  }
+  return out;
+}
 
 function buildRedirectHeaders(
   currentHeaders: Record<string, string>,
@@ -439,12 +476,123 @@ function buildRedirectHeaders(
   return nextHeaders;
 }
 
+function extractSetCookies(headers: Headers): string[] {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  if (typeof getSetCookie === 'function') {
+    return getSetCookie.call(headers);
+  }
+  const single = headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+function buildFulfillHeaders(
+  headers: Headers,
+  bodyLength: number,
+  accumulatedSetCookies: string[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (STRIPPED_RESPONSE_HEADERS.has(lower) || lower === 'set-cookie') {
+      return;
+    }
+    out[lower] = value;
+  });
+  if (accumulatedSetCookies.length > 0) {
+    out['set-cookie'] = accumulatedSetCookies.join('\n');
+  }
+  out['content-length'] = String(bodyLength);
+  return out;
+}
+
+/**
+ * Streams an upstream HTTP(S) response with an active byte-counter abort (`AbortController`
+ * + `reader.cancel()`) so oversized chunked, compressed, or mislabeled responses are aborted
+ * during download rather than buffered in full before checking size.
+ */
+async function fetchBoundedResponse(
+  targetUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  postData: Buffer | string | undefined,
+  maxResponseBytes: number,
+): Promise<{ status: number; headers: Headers; body: Buffer }> {
+  const controller = new AbortController();
+  const hasBody =
+    method !== 'GET' &&
+    method !== 'HEAD' &&
+    postData !== undefined &&
+    (typeof postData === 'string' ? postData.length > 0 : postData.byteLength > 0);
+  const bodyInit = hasBody
+    ? typeof postData === 'string'
+      ? postData
+      : new Uint8Array(postData)
+    : undefined;
+
+  const response = await fetch(targetUrl, {
+    method,
+    headers,
+    body: bodyInit,
+    redirect: 'manual',
+    signal: controller.signal,
+  });
+
+  const declaredHeader = response.headers.get('content-length');
+  if (declaredHeader !== null) {
+    const declaredLen = Number(declaredHeader);
+    if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+      controller.abort();
+      throw new ResponseSizeLimitError(
+        `Response Content-Length (${declaredLen}) exceeded limit (${maxResponseBytes} bytes)`,
+      );
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxResponseBytes) {
+            await reader.cancel().catch(() => {});
+            controller.abort();
+            throw new ResponseSizeLimitError(
+              `Response stream (${totalBytes} bytes) exceeded limit (${maxResponseBytes} bytes)`,
+            );
+          }
+          chunks.push(Buffer.from(value));
+        }
+      }
+    } catch (err) {
+      if (err instanceof ResponseSizeLimitError) {
+        throw err;
+      }
+      controller.abort();
+      throw err;
+    }
+  }
+
+  const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
+  return {
+    status: response.status,
+    headers: response.headers,
+    body,
+  };
+}
+
 /**
  * Installs a context-wide Playwright `context.route` SSRF guard covering:
  * - Top-level `page.goto(...)` navigations and new tabs/popups
  * - Subresource requests (`<img>`, `<iframe>`, `<script>`, `fetch()`, XHR)
  * - Execution-time DNS resolution (catching DNS rebinding / TOCTOU)
- * - HTTP 3xx `Location` redirects (aborting before Chromium follows to a blocked target)
+ * - Bounded-stream response enforcement (aborting oversized streams mid-download)
+ * - HTTP 3xx `Location` validation across multi-hop redirect chains (up to 10 hops)
  */
 export async function installSsrfContextGuard(
   context: BrowserContext,
@@ -494,41 +642,42 @@ export async function installSsrfContextGuard(
     try {
       let currentUrl = requestUrl;
       let currentMethod = request.method();
-      let currentHeaders = await request.allHeaders().catch(() => ({ ...request.headers() }));
-      let currentPostData: string | Buffer | undefined = request.postDataBuffer() ?? undefined;
-      let response = await route.fetch({ maxRedirects: 0 });
+      const rawHeaders = await request.allHeaders().catch(() => ({ ...request.headers() }));
+      let currentHeaders = buildUpstreamHeaders(rawHeaders);
+      let currentPostData: Buffer | string | undefined = request.postDataBuffer() ?? undefined;
+      const accumulatedSetCookies: string[] = [];
+
+      let res = await fetchBoundedResponse(
+        currentUrl,
+        currentMethod,
+        currentHeaders,
+        currentPostData,
+        maxResponseBytes,
+      );
 
       for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
-        const status = response.status();
-        const resHeaders = response.headers();
-        if (!REDIRECT_STATUSES.has(status)) {
-          const declaredLen = Number(resHeaders['content-length'] || 0);
-          if (declaredLen > maxResponseBytes) {
-            await blockRoute(
-              route,
-              currentUrl,
-              `Response Content-Length (${declaredLen}) exceeded limit (${maxResponseBytes} bytes)`,
-              false,
-            );
-            return;
-          }
-          const bodyBuf = await response.body();
-          if (bodyBuf.byteLength > maxResponseBytes) {
-            await blockRoute(
-              route,
-              currentUrl,
-              `Response body (${bodyBuf.byteLength}) exceeded limit (${maxResponseBytes} bytes)`,
-              false,
-            );
-            return;
-          }
-          await route.fulfill({ response, body: bodyBuf }).catch(() => {});
+        accumulatedSetCookies.push(...extractSetCookies(res.headers));
+
+        if (!REDIRECT_STATUSES.has(res.status)) {
+          await route
+            .fulfill({
+              status: res.status,
+              headers: buildFulfillHeaders(res.headers, res.body.byteLength, accumulatedSetCookies),
+              body: res.body,
+            })
+            .catch(() => {});
           return;
         }
 
-        const location = resHeaders['location'];
+        const location = res.headers.get('location');
         if (!location) {
-          await route.fulfill({ response }).catch(() => {});
+          await route
+            .fulfill({
+              status: res.status,
+              headers: buildFulfillHeaders(res.headers, res.body.byteLength, accumulatedSetCookies),
+              body: res.body,
+            })
+            .catch(() => {});
           return;
         }
 
@@ -552,25 +701,39 @@ export async function installSsrfContextGuard(
           return;
         }
 
-        // Preserve method & body for 307/308; downgrade to GET and clear body for 301/302/303 per RFC 9110.
-        const downgradedToGet = status === 301 || status === 302 || status === 303;
+        // RFC 9110 redirect method semantics:
+        // - 301/302: only POST is rewritten to GET (PUT/PATCH/DELETE/GET/HEAD preserve method)
+        // - 303: any method other than GET/HEAD is rewritten to GET
+        // - 307/308: method and body are preserved
+        const downgradedToGet =
+          res.status === 303
+            ? currentMethod !== 'GET' && currentMethod !== 'HEAD'
+            : res.status === 301 || res.status === 302
+              ? currentMethod === 'POST'
+              : false;
+
         if (downgradedToGet) {
-          currentMethod = currentMethod === 'HEAD' ? 'HEAD' : 'GET';
-          currentPostData = '';
+          currentMethod = 'GET';
+          currentPostData = undefined;
         }
+
         currentHeaders = buildRedirectHeaders(currentHeaders, currentUrl, resolvedLocation, downgradedToGet);
         currentUrl = resolvedLocation;
-        response = await route.fetch({
-          url: currentUrl,
-          method: currentMethod,
-          headers: currentHeaders,
-          ...(currentPostData !== undefined ? { postData: currentPostData } : {}),
-          maxRedirects: 0,
-        });
+        res = await fetchBoundedResponse(
+          currentUrl,
+          currentMethod,
+          currentHeaders,
+          currentPostData,
+          maxResponseBytes,
+        );
       }
 
       await blockRoute(route, currentUrl, `Exceeded max redirect hops (${MAX_REDIRECT_HOPS})`, true);
-    } catch {
+    } catch (err: any) {
+      if (err instanceof ResponseSizeLimitError) {
+        await blockRoute(route, requestUrl, err.message, false);
+        return;
+      }
       // Upstream connection failure/reset (e.g. unreachable host) — let Playwright fail naturally.
       await route.abort('failed').catch(() => {});
     }
