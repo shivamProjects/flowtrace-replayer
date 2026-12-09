@@ -153,6 +153,35 @@ const enterpriseDnsOk = await validateExecutionUrlWithDns('https://fusion-erp.in
 assert.equal(enterpriseDnsOk.hostname, 'fusion-erp.internal.corp');
 pass('dns/blocks-rebinding-to-metadata-and-loopback-while-allowing-enterprise-rfc1918');
 
+// DNS failure (ENOTFOUND): split-horizon allowed by default, fail-closed with FLOWTRACE_STRICT_DNS_RESOLUTION=true
+const enotfoundLookup = async () => {
+  const err = new Error('getaddrinfo ENOTFOUND split-horizon.erp.corp');
+  err.code = 'ENOTFOUND';
+  throw err;
+};
+const splitHorizonOk = await validateExecutionUrlWithDns('https://split-horizon.erp.corp/fscmUI', {
+  isProduction: true,
+  lookupFn: enotfoundLookup,
+});
+assert.equal(splitHorizonOk.hostname, 'split-horizon.erp.corp');
+
+const prevStrictDns = process.env.FLOWTRACE_STRICT_DNS_RESOLUTION;
+process.env.FLOWTRACE_STRICT_DNS_RESOLUTION = 'true';
+try {
+  await assert.rejects(
+    () =>
+      validateExecutionUrlWithDns('https://missing.erp.corp/fscmUI', {
+        isProduction: true,
+        lookupFn: enotfoundLookup,
+      }),
+    (err) => err instanceof SsrfPolicyError,
+  );
+} finally {
+  if (prevStrictDns === undefined) delete process.env.FLOWTRACE_STRICT_DNS_RESOLUTION;
+  else process.env.FLOWTRACE_STRICT_DNS_RESOLUTION = prevStrictDns;
+}
+pass('dns/enotfound-respects-FLOWTRACE_STRICT_DNS_RESOLUTION');
+
 // ── 4. Real Playwright BrowserContext Execution-Boundary Tests ────────────
 
 const server = http.createServer((req, res) => {
@@ -169,6 +198,53 @@ const server = http.createServer((req, res) => {
   if (req.url === '/redirect-ok') {
     res.writeHead(302, { Location: '/ok' });
     res.end();
+    return;
+  }
+  if (req.url === '/redirect-chain') {
+    res.writeHead(302, { Location: '/redirect-metadata' });
+    res.end();
+    return;
+  }
+  if (req.url === '/echo-post' && req.method === 'POST') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'set-cookie': 'ft_session=ok; Path=/',
+        'x-echo-ok': 'true',
+      });
+      res.end(JSON.stringify({
+        method: req.method,
+        token: req.headers['x-custom-token'] || null,
+        body: JSON.parse(body || '{}'),
+      }));
+    });
+    return;
+  }
+  if (req.url === '/large-payload') {
+    const payload = Buffer.alloc(2 * 1024 * 1024, 'A');
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': String(payload.length),
+    });
+    res.end(payload);
+    return;
+  }
+  if (req.url === '/popup-and-iframe-ssrf') {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`
+      <html>
+        <body>
+          <h1 id="ready">Ready</h1>
+          <iframe src="http://metadata.google.internal/computeMetadata/v1/"></iframe>
+          <script>
+            window.open('http://169.254.169.254/latest/meta-data/', '_blank');
+          </script>
+        </body>
+      </html>
+    `);
     return;
   }
   if (req.url === '/subresource-ssrf') {
@@ -248,6 +324,71 @@ try {
     'Expected fetch() subresource to metadata.google.internal to be blocked',
   );
   pass('playwright/blocks-subresource-img-and-fetch-ssrf');
+
+  // Negative: multi-hop redirect chain (/redirect-chain -> /redirect-metadata -> 169.254.169.254)
+  blockedEvents.length = 0;
+  const chainPage = await context.newPage();
+  await assert.rejects(
+    () => chainPage.goto(`${origin}/redirect-chain`, { timeout: 5000 }),
+  );
+  assert.ok(
+    blockedEvents.some((e) => e.url.includes('169.254.169.254') && e.isRedirect === true),
+    'Expected multi-hop redirect chain to 169.254.169.254 to be blocked',
+  );
+  pass('playwright/blocks-multi-hop-redirect-chain-to-metadata');
+
+  // Negative: popup (window.open) + iframe SSRF interception across BrowserContext
+  blockedEvents.length = 0;
+  const popupHostPage = await context.newPage();
+  await popupHostPage.goto(`${origin}/popup-and-iframe-ssrf`, { waitUntil: 'networkidle' });
+  assert.equal(await popupHostPage.textContent('#ready'), 'Ready');
+  assert.ok(
+    blockedEvents.some((e) => e.url.includes('metadata.google.internal')),
+    'Expected <iframe> SSRF to metadata.google.internal to be blocked',
+  );
+  assert.ok(
+    blockedEvents.some((e) => e.url.includes('169.254.169.254')),
+    'Expected popup window.open SSRF to 169.254.169.254 to be blocked',
+  );
+  pass('playwright/blocks-popup-and-iframe-ssrf');
+
+  // Positive: POST method, custom header, JSON body, response headers, and Set-Cookie preservation
+  const postPage = await context.newPage();
+  await postPage.goto(`${origin}/ok`, { waitUntil: 'domcontentloaded' });
+  const postResult = await postPage.evaluate(async (targetOrigin) => {
+    const res = await fetch(`${targetOrigin}/echo-post`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-custom-token': 'abc123',
+      },
+      body: JSON.stringify({ invoice: 'INV-42' }),
+    });
+    return {
+      status: res.status,
+      echoHeader: res.headers.get('x-echo-ok'),
+      json: await res.json(),
+      cookie: document.cookie,
+    };
+  }, origin);
+  assert.equal(postResult.status, 200);
+  assert.equal(postResult.echoHeader, 'true');
+  assert.deepEqual(postResult.json, {
+    method: 'POST',
+    token: 'abc123',
+    body: { invoice: 'INV-42' },
+  });
+  assert.ok(postResult.cookie.includes('ft_session=ok'), 'Expected Set-Cookie to be preserved');
+  pass('playwright/preserves-post-method-body-headers-and-cookies');
+
+  // Positive: large 2 MB response delivery intact
+  const largeLen = await postPage.evaluate(async (targetOrigin) => {
+    const res = await fetch(`${targetOrigin}/large-payload`);
+    const buf = await res.arrayBuffer();
+    return buf.byteLength;
+  }, origin);
+  assert.equal(largeLen, 2 * 1024 * 1024);
+  pass('playwright/delivers-large-2mb-response-intact');
 
   await context.close();
 
