@@ -25,6 +25,8 @@ export interface SsrfGuardOptions {
   lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
   /** Inspect HTTP 3xx Location headers before Chromium follows redirects (default true). */
   inspectRedirects?: boolean;
+  /** Maximum response body size in bytes buffered during redirect-safe proxy fulfillment (default 25 MiB). */
+  maxResponseBytes?: number;
   /** Optional callback invoked whenever a request or redirect is blocked. */
   onBlocked?: (event: { url: string; reason: string; isRedirect: boolean }) => void;
   /** Optional logger (defaults to console.warn). */
@@ -408,6 +410,34 @@ export async function validateExecutionUrlWithDns(
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const NON_NETWORK_SCHEMES = new Set(['about:', 'blob:', 'data:']);
 const MAX_REDIRECT_HOPS = 10;
+const DEFAULT_MAX_PROXY_RESPONSE_BYTES = 25 * 1024 * 1024;
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-api-key',
+]);
+
+function buildRedirectHeaders(
+  currentHeaders: Record<string, string>,
+  fromUrl: string,
+  toUrl: string,
+  downgradedToGet: boolean,
+): Record<string, string> {
+  const nextHeaders: Record<string, string> = {};
+  const sameOrigin = new URL(fromUrl).origin === new URL(toUrl).origin;
+  for (const [k, v] of Object.entries(currentHeaders)) {
+    const lower = k.toLowerCase();
+    if (!sameOrigin && SENSITIVE_REDIRECT_HEADERS.has(lower)) {
+      continue;
+    }
+    if (downgradedToGet && (lower === 'content-length' || lower === 'content-type')) {
+      continue;
+    }
+    nextHeaders[lower] = v;
+  }
+  return nextHeaders;
+}
 
 /**
  * Installs a context-wide Playwright `context.route` SSRF guard covering:
@@ -421,6 +451,9 @@ export async function installSsrfContextGuard(
   options: SsrfGuardOptions = {},
 ): Promise<void> {
   const inspectRedirects = options.inspectRedirects ?? true;
+  const maxResponseBytes =
+    options.maxResponseBytes ??
+    (Number(process.env.FLOWTRACE_MAX_PROXY_RESPONSE_BYTES) || DEFAULT_MAX_PROXY_RESPONSE_BYTES);
   const log = options.log ?? ((msg: string) => console.warn(msg));
 
   const blockRoute = async (route: Route, targetUrl: string, reason: string, isRedirect: boolean) => {
@@ -461,17 +494,39 @@ export async function installSsrfContextGuard(
     try {
       let currentUrl = requestUrl;
       let currentMethod = request.method();
+      let currentHeaders = await request.allHeaders().catch(() => ({ ...request.headers() }));
+      let currentPostData: string | Buffer | undefined = request.postDataBuffer() ?? undefined;
       let response = await route.fetch({ maxRedirects: 0 });
 
       for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
         const status = response.status();
+        const resHeaders = response.headers();
         if (!REDIRECT_STATUSES.has(status)) {
-          await route.fulfill({ response }).catch(() => {});
+          const declaredLen = Number(resHeaders['content-length'] || 0);
+          if (declaredLen > maxResponseBytes) {
+            await blockRoute(
+              route,
+              currentUrl,
+              `Response Content-Length (${declaredLen}) exceeded limit (${maxResponseBytes} bytes)`,
+              false,
+            );
+            return;
+          }
+          const bodyBuf = await response.body();
+          if (bodyBuf.byteLength > maxResponseBytes) {
+            await blockRoute(
+              route,
+              currentUrl,
+              `Response body (${bodyBuf.byteLength}) exceeded limit (${maxResponseBytes} bytes)`,
+              false,
+            );
+            return;
+          }
+          await route.fulfill({ response, body: bodyBuf }).catch(() => {});
           return;
         }
 
-        const headers = response.headers();
-        const location = headers['location'];
+        const location = resHeaders['location'];
         if (!location) {
           await route.fulfill({ response }).catch(() => {});
           return;
@@ -497,14 +552,19 @@ export async function installSsrfContextGuard(
           return;
         }
 
-        // Preserve method for 307/308; downgrade to GET for 301/302/303 per RFC 9110.
-        if (status === 301 || status === 302 || status === 303) {
+        // Preserve method & body for 307/308; downgrade to GET and clear body for 301/302/303 per RFC 9110.
+        const downgradedToGet = status === 301 || status === 302 || status === 303;
+        if (downgradedToGet) {
           currentMethod = currentMethod === 'HEAD' ? 'HEAD' : 'GET';
+          currentPostData = '';
         }
+        currentHeaders = buildRedirectHeaders(currentHeaders, currentUrl, resolvedLocation, downgradedToGet);
         currentUrl = resolvedLocation;
         response = await route.fetch({
           url: currentUrl,
           method: currentMethod,
+          headers: currentHeaders,
+          ...(currentPostData !== undefined ? { postData: currentPostData } : {}),
           maxRedirects: 0,
         });
       }
