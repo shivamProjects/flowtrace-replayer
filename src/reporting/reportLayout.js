@@ -62,7 +62,7 @@ function drawHeader(doc) {
     .stroke();
 }
 
-function drawFooter(doc, pageNum, totalPages, runId = '') {
+function drawFooter(doc, pageNum, totalPages, runId = '', profileLabel = '') {
   const y = PAGE.footerY;
   doc
     .moveTo(PAGE.marginLeft, y - 8)
@@ -71,9 +71,10 @@ function drawFooter(doc, pageNum, totalPages, runId = '') {
     .strokeColor(COLORS.border)
     .stroke();
 
-  const leftText = runId && runId !== '—'
-    ? `Confidential · FlowTrace · Run ${runId}`
-    : 'Confidential · FlowTrace';
+  const parts = ['Confidential · FlowTrace'];
+  if (runId && runId !== '—') parts.push(`Run ${runId}`);
+  if (profileLabel) parts.push(`${profileLabel} Profile`);
+  const leftText = parts.join(' · ');
   doc.font(FONTS.regular).fontSize(8).fillColor(COLORS.textMuted).text(leftText, PAGE.marginLeft, y);
 
   const pageLabel = `${pageNum} / ${totalPages}`;

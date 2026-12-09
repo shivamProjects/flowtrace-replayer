@@ -220,7 +220,9 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
           missing: false,
           width: encoded.width,
           height: encoded.height,
-          sha256: encoded.sha256,
+          sha256: rawSha,
+          originalSha256: rawSha,
+          pdfDerivativeSha256: encoded.sha256,
           encodedBuffer: encoded.buffer,
           targetCrop,
           associatedSteps: [step],
@@ -316,7 +318,16 @@ function renderEvidencePages(doc, manifest, model, sectionTracker = null) {
   const cards = [...manifest.uniqueImages, ...manifest.missingOrUnreadable];
   if (cards.length === 0) return;
 
-  const evSubtitle = `${manifest.counts.distinctImages} distinct image(s) · ${manifest.counts.stepsWithEvidence} step record(s) with evidence (${manifest.counts.duplicateReferences} duplicate reference(s))`;
+  const c = manifest.counts;
+  const evParts = [
+    `${c.distinctImages} distinct image(s)`,
+    `${c.stepsWithEvidence} step record(s) with evidence (${c.duplicateReferences} shared ref(s))`,
+  ];
+  if (c.missingExpected > 0) evParts.push(`${c.missingExpected} missing`);
+  if (c.notApplicable > 0) evParts.push(`${c.notApplicable} N/A`);
+  if (c.excluded > 0) evParts.push(`${c.excluded} omitted by profile`);
+  if (c.unreadable > 0) evParts.push(`${c.unreadable} unreadable`);
+  const evSubtitle = evParts.join(' · ');
   const titleH = layout.measureSectionTitleHeight(doc, 'Visual Execution Evidence', evSubtitle);
   const firstGeom = computeEvidenceCardGeometry(cards[0]);
 

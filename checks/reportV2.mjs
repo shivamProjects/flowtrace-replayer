@@ -351,10 +351,62 @@ try {
     }
     if (profileName === 'audit') {
       assert.ok(destP.has('section_evidence_index'), 'R44: Shared evidence reference index exists');
-      assert.ok(extracted.includes('SHA-256'), 'R47: Audit profile includes computed evidence hash manifest');
-      assert.ok(/[0-9a-f]{32,}/i.test(extracted), 'R47-A: Audit profile includes full 64-hex SHA-256');
     }
   }
+
+  // 9. Dual-artifact PDF + JSON generation & reconciliation
+  const dualGen = new ReportGenerator('exec-dual', 'run-dual', 'DUAL-01', tmpDir);
+  const dualShotDir = path.join(tmpDir, 'exec-dual');
+  fs.mkdirSync(dualShotDir, { recursive: true });
+  fs.writeFileSync(path.join(dualShotDir, 'd0.png'), pngStub);
+  const dualOut = await dualGen.generateExecutionReports({
+    executionId: 'exec-dual',
+    runId: 'run-dual',
+    scriptCode: 'DUAL-01',
+    scriptName: 'Dual Artifact Reconciliation',
+    status: 'PASSED',
+    duration: 4200,
+    scriptParameters: [{ key: 'erpPassword', value: 'DualSecret99!' }],
+    outputs: { orderNumber: 'PO-9988' },
+    results: [
+      {
+        stepIndex: 0,
+        action: 'click',
+        description: 'Select Business Unit',
+        status: 'passed',
+        healed: true,
+        originalLocator: '#volatile-1',
+        recoveredLocator: 'role=combobox[name="Business Unit"]',
+        healStrategy: 'ACCESSIBLE_NAME',
+        durationMs: 1200,
+        screenshotFile: 'd0.png',
+      },
+      {
+        stepIndex: 1,
+        action: 'fill',
+        description: 'Step 2',
+        value: 'DualSecret99!',
+        status: 'passed',
+        durationMs: 300,
+        screenshotFile: 'd0.png',
+      },
+    ],
+  }, { profile: 'standard' });
+
+  const dualPdfText = extractPdfText(fs.readFileSync(dualOut.pdf.pdfPath));
+  const dualJsonRaw = fs.readFileSync(dualOut.json.jsonPath, 'utf8');
+  assert.equal(dualPdfText.includes('Technical Metadata & Evidence Inventory'), false, 'Dual-spec: no standalone Technical Metadata section in PDF');
+  assert.equal(dualPdfText.includes('Evidence Hash Manifest'), false, 'Dual-spec: no hash manifest in Standard PDF');
+  assert.equal(dualPdfText.includes('#volatile-1'), false, 'Dual-spec: raw locators omitted from Standard PDF');
+  assert.equal(dualPdfText.includes('DualSecret99!'), false, 'Dual-spec: no secret canary in PDF');
+  assert.equal(dualJsonRaw.includes('DualSecret99!'), false, 'Dual-spec: no secret canary in JSON');
+  assert.equal(dualOut.json.diagnostics.integrity.pdfChecksum, dualOut.pdf.sha256, 'Dual-spec: JSON integrity.pdfChecksum matches finalized PDF SHA-256');
+  assert.equal(dualOut.json.diagnostics.summary.plannedSteps, dualOut.pdf.model.metrics.plannedSteps);
+  assert.equal(dualOut.json.diagnostics.summary.healedSteps, 1);
+  assert.equal(dualOut.json.diagnostics.healing[0].originalLocator, '#volatile-1');
+  assert.ok(/^[0-9a-f]{64}$/.test(dualOut.json.diagnostics.evidence.items[0].sha256), 'Dual-spec: full 64-hex SHA-256 in JSON');
+  assert.equal(dualOut.json.diagnostics.runtime.browser.version, null, 'Dual-spec: unknown browser version stays null');
+  pass('reportV2/dual-artifact-pdf-and-json-reconciliation');
 
   // R39-A: Compact profile WITHOUT scriptParameters still redacts conservative password-like step values
   const compactNoParamsGen = new ReportGenerator('exec-r39-noparams', 'run-r39-noparams', 'SEC-02', tmpDir);

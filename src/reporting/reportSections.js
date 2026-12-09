@@ -202,18 +202,25 @@ function renderExecutiveSummary(doc, model, evidenceManifest, sectionTracker = n
     doc.y = fy + boxH + 10;
   }
 
-  // Execution context grid (includes Execution coverage & Executed-step pass rate)
+  // Execution context grid (redistributes Recording/Attempt & Target URL cleanly into Executive Summary)
+  const recLabel =
+    model.run.recordingId !== '—' || model.run.recordingVersion !== '—'
+      ? `${model.run.recordingId} / ${model.run.recordingVersion} (Attempt ${model.run.attempt})`
+      : `Attempt ${model.run.attempt}`;
+
   doc.y = layout.drawKeyValueGrid(
     doc,
     [
       ['Environment', model.run.environmentName],
       ['Execution coverage', `${model.metrics.executionCoverageLabel} (${model.metrics.executedPassRateLabel} executed pass)`],
+      ['Target URL', model.run.targetUrl],
+      ['Recording / Attempt', recLabel],
       ['Triggered by', model.run.triggeredBy],
       ['Trigger type', model.run.triggerType],
       ['Started', model.run.startedAt],
       ['Completed', model.run.completedAt],
       ['Worker', model.run.workerNode],
-      ['Browser / Protocol', `${model.run.browser} · ${model.run.protocolVersion}`],
+      ['Browser', model.run.browserVersion !== '—' ? `${model.run.browser} (${model.run.browserVersion})` : model.run.browser],
     ],
     doc.y,
   ) + 4;
@@ -278,19 +285,19 @@ function renderReportContentsIndex(doc, model, evidenceManifest, sectionTracker,
   const hasParams = Boolean(profile?.includeParameters) && model.parameters.length > 0;
   const hasAudit =
     Boolean(profile?.includeAuditTrail) &&
-    (model.auditTrail.length > 0 || (evidenceManifest?.uniqueImages?.length || 0) > 0);
+    (model.auditTrail.length > 0 ||
+      (Boolean(profile?.includeEvidenceHashAppendix) && (evidenceManifest?.uniqueImages?.length || 0) > 0));
 
   // R33 / R43-A: Derive directly from the enabled & rendered section registry
   const rawItems = [
     ['Executive summary', 'section_summary'],
     hasAnalysis ? ['Execution analysis & slowest steps', 'section_analysis'] : null,
-    hasHealing ? ['AI self-healing evidence', 'section_healing'] : null,
+    hasHealing ? ['AI self-healing summary', 'section_healing'] : null,
     ['Step execution details', 'section_step_details'],
     hasEvidence ? ['Visual execution evidence', 'section_evidence'] : null,
     hasEvidenceIndex ? ['Shared evidence reference index', 'section_evidence_index'] : null,
     hasParams ? ['Execution parameters', 'section_parameters'] : null,
-    hasAudit ? ['Audit trail & evidence hashes', 'section_audit'] : null,
-    ['Technical metadata & integrity', 'section_metadata'],
+    hasAudit ? ['Audit trail', 'section_audit'] : null,
   ].filter(Boolean);
 
   const items = rawItems.map((pair, idx) => [String(idx + 1).padStart(2, '0'), pair[0], pair[1]]);
@@ -345,7 +352,7 @@ function renderExecutionAnalysis(doc, model, sectionTracker = null) {
   layout.drawSectionTitle(
     doc,
     'Execution Analysis',
-    `${model.metrics.plannedSteps} planned · ${model.metrics.executedSteps} executed · Wall-clock ${model.run.durationLabel}`,
+    `${model.metrics.plannedSteps} planned · ${model.metrics.executedSteps} executed · Wall-clock ${model.run.durationLabel} (steps ${model.run.measuredStepLabel}, overhead ${model.run.unattributedOverheadLabel})`,
   );
 
   if (model.phases.length > 0) {
@@ -392,25 +399,66 @@ function renderExecutionAnalysis(doc, model, sectionTracker = null) {
   }
 }
 
-function renderHealingSummary(doc, model, evidenceManifest, sectionTracker = null) {
+function renderHealingSummary(doc, model, evidenceManifest, sectionTracker = null, profile = null) {
   if (model.healedSteps.length === 0) return;
 
+  const includeRawLocators = Boolean(profile?.includeRawLocatorsInPdf);
+
+  if (includeRawLocators) {
+    layout.drawSectionWithTable(doc, {
+      title: 'AI Self-Healing Summary',
+      subtitle: `${model.healedSteps.length} locator recovery event(s) · Full diagnostics in execution-details.json`,
+      destName: 'section_healing',
+      bookmarkTitle: 'AI Self-Healing',
+      sectionTracker,
+      tableOptions: {
+        columns: [
+          { key: 'code', label: 'Step', width: 42, font: FONTS.bold },
+          { key: 'description', label: 'Action', width: 120 },
+          { key: 'originalLocator', label: 'Original Locator', width: 135, fontSize: 7.5 },
+          { key: 'recoveredLocator', label: 'Recovered Locator', width: 145, fontSize: 7.5 },
+          {
+            key: 'evidenceLabel',
+            label: 'Evidence',
+            width: PAGE.contentWidth - 442,
+            align: 'right',
+            color: (r) => (r.destName ? COLORS.link : COLORS.textMuted),
+            goTo: (r) => r.destName,
+          },
+        ],
+        rows: model.healedSteps.map((s) => {
+          const ev = evidenceManifest?.stepToEvidence?.get(s.code);
+          return {
+            code: s.code,
+            description: s.description,
+            originalLocator: s.originalLocator || '—',
+            recoveredLocator: s.recoveredLocator || s.healStrategy || 'Recovered',
+            evidenceLabel: ev ? ev.evidenceId : '—',
+            destName: ev ? ev.destName : undefined,
+          };
+        }),
+      },
+    });
+    return;
+  }
+
+  // Business-friendly healing summary (raw CSS/XPath locators kept in execution-details.json)
   layout.drawSectionWithTable(doc, {
-    title: 'AI Self-Healing Evidence',
-    subtitle: `${model.healedSteps.length} locator recovery event(s)`,
+    title: 'AI Self-Healing Summary',
+    subtitle: `${model.healedSteps.length} control(s) recovered automatically · Raw locator diagnostics in execution-details.json`,
     destName: 'section_healing',
     bookmarkTitle: 'AI Self-Healing',
     sectionTracker,
     tableOptions: {
       columns: [
         { key: 'code', label: 'Step', width: 42, font: FONTS.bold },
-        { key: 'description', label: 'Action', width: 120 },
-        { key: 'originalLocator', label: 'Original Locator', width: 135, fontSize: 7.5 },
-        { key: 'recoveredLocator', label: 'Recovered Locator', width: 145, fontSize: 7.5 },
+        { key: 'description', label: 'Action', width: 140 },
+        { key: 'outcome', label: 'Recovery Outcome', width: 110, font: FONTS.bold, color: () => COLORS.warning },
+        { key: 'summary', label: 'Business Summary', width: PAGE.contentWidth - 344, fontSize: 8 },
         {
           key: 'evidenceLabel',
           label: 'Evidence',
-          width: PAGE.contentWidth - 442,
+          width: 52,
           align: 'right',
           color: (r) => (r.destName ? COLORS.link : COLORS.textMuted),
           goTo: (r) => r.destName,
@@ -421,8 +469,10 @@ function renderHealingSummary(doc, model, evidenceManifest, sectionTracker = nul
         return {
           code: s.code,
           description: s.description,
-          originalLocator: s.originalLocator || '—',
-          recoveredLocator: s.recoveredLocator || s.healStrategy || 'Recovered',
+          outcome: 'Recovered',
+          summary: s.healStrategy
+            ? `Original locator changed; recovered via ${s.healStrategy}.`
+            : 'Original locator no longer matched; element recovered and action completed.',
           evidenceLabel: ev ? ev.evidenceId : '—',
           destName: ev ? ev.destName : undefined,
         };
@@ -574,13 +624,13 @@ function renderExecutionParameters(doc, model, profile, sectionTracker = null) {
 
 function renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker = null) {
   const hasAuditEvents = profile.includeAuditTrail && model.auditTrail.length > 0;
-  const hasEvidenceHashes = profile.includeAuditTrail && (manifest?.uniqueImages?.length || 0) > 0;
-  const isAuditProfile = profile.name === 'audit';
+  const hasEvidenceHashes =
+    Boolean(profile.includeEvidenceHashAppendix) && (manifest?.uniqueImages?.length || 0) > 0;
 
   if (hasAuditEvents) {
-    const auditSub = `${model.auditTrail.length} reported activity record(s) (external verification/signing tracked separately)`;
+    const auditSub = `${model.auditTrail.length} reported activity record(s) · Machine-readable checksums in execution-details.json`;
     layout.drawSectionWithTable(doc, {
-      title: 'Audit Trail & Evidence Hashes',
+      title: 'Audit Trail',
       subtitle: auditSub,
       destName: 'section_audit',
       bookmarkTitle: 'Audit Trail',
@@ -601,7 +651,7 @@ function renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker =
     });
   }
 
-  // R47-A: Full 64-hex SHA-256 in Audit profile; clearly labeled prefix in Standard
+  // Optional full 64-hex Evidence Hash Manifest appendix (Audit profile opt-in; always in JSON)
   if (hasEvidenceHashes) {
     const hashTableOpts = {
       keepShortTogether: manifest.uniqueImages.length <= 8,
@@ -611,17 +661,17 @@ function renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker =
         { key: 'stepCode', label: 'Primary Step', width: 68 },
         {
           key: 'shaDisplay',
-          label: isAuditProfile ? 'SHA-256 (64-hex, computed)' : 'SHA-256 Prefix (computed)',
+          label: 'SHA-256 (64-hex, original)',
           width: PAGE.contentWidth - 206,
           font: FONTS.mono,
-          fontSize: isAuditProfile ? 6.8 : 7.5,
+          fontSize: 6.8,
         },
         { key: 'state', label: 'Capture State', width: 80, align: 'right' },
       ],
       rows: manifest.uniqueImages.map((g) => ({
         evidenceId: g.evidenceId,
         stepCode: `Step ${g.step.code}`,
-        shaDisplay: g.sha256 ? (isAuditProfile ? g.sha256 : `${g.sha256.slice(0, 16)}…`) : '—',
+        shaDisplay: g.originalSha256 || g.sha256 || '—',
         state: g.state,
       })),
     };
@@ -639,47 +689,6 @@ function renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker =
       layout.drawTable(doc, hashTableOpts);
     }
   }
-
-  const c = manifest?.counts || {};
-  const missingParts = [
-    `${c.missingExpected ?? 0} missing`,
-    `${c.notApplicable ?? 0} N/A`,
-    `${c.excluded ?? 0} excluded`,
-  ];
-  if ((c.unreadable ?? 0) > 0) missingParts.push(`${c.unreadable} unreadable`);
-
-  const metaPairs = [
-    ['Report Profile', profile.label],
-    ['Generated At', model.generatedAt],
-    ['Recording ID / Version', `${model.run.recordingId} / ${model.run.recordingVersion}`],
-    ['Execution Attempt', model.run.attempt],
-    ['Target URL', model.run.targetUrl],
-    ['Browser / Protocol', `${model.run.browser} (${model.run.browserVersion}) · ${model.run.protocolVersion}`],
-    ['Wall-Clock / Step Sum', `${model.run.durationLabel} total · ${model.run.measuredStepLabel} steps`],
-    ['Unattributed Overhead', model.run.unattributedOverheadLabel],
-    [
-      'Distinct Evidence Images',
-      `${c.distinctImages ?? 0} unique (${c.stepsWithEvidence ?? 0} steps · ${c.duplicateReferences ?? 0} shared refs)`,
-    ],
-    ['Missing / N/A / Excluded', missingParts.join(' · ')],
-  ];
-
-  // R40: Measure complete metadata block before rendering so 1-2 rows never spill onto an orphan trailing page
-  const metaSub = 'Note: Final whole-file PDF SHA-256 is computed externally post-write.';
-  const metaTitleH = layout.measureSectionTitleHeight(doc, 'Technical Metadata & Evidence Inventory', metaSub);
-  const metaGridH = layout.measureKeyValueGridHeight(doc, metaPairs);
-  layout.ensurePageSpace(doc, metaTitleH + metaGridH + 8);
-
-  layout.addBookmark(doc, 'Technical Metadata & Evidence Inventory', 'section_metadata', doc.y);
-  recordSectionLocation(doc, sectionTracker, 'section_metadata');
-  layout.drawSectionTitle(
-    doc,
-    'Technical Metadata & Evidence Inventory',
-    metaSub,
-    'section_metadata',
-    doc.y,
-  );
-  doc.y = layout.drawKeyValueGrid(doc, metaPairs, doc.y);
 }
 
 module.exports = {
