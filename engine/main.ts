@@ -34,6 +34,7 @@ import { assertReplayable, describeAction, normalizeAction, parseRecording } fro
 import { ReplaySurfaceRegistry } from './surfaces';
 import { resolveRelativeNav } from './relative-nav';
 import { installSettleProbe, waitForPaint } from './settle';
+import { installSsrfContextGuard } from './ssrfGuard';
 import {
   RECOVERY_MAX_ATTEMPTS, RECOVERY_RUN_MS, RECOVERY_STEP_MS,
   LOGIN_SETTLE_MS, SLOW_STEP_MS, STEP_BUDGET_MS, describeTimeouts,
@@ -404,6 +405,12 @@ test.describe('Dynamic Action Replayer', () => {
     if (productName !== patch.productName) {
       console.log(`[patch] product named by the caller: "${productName}"`);
     }
+
+    // Execution-boundary SSRF guard: intercept every navigation, redirect, and
+    // subresource request across the entire BrowserContext (including popups).
+    await installSsrfContextGuard(page.context(), {
+      log: (msg) => console.log(msg),
+    });
 
     // Must be installed before the first navigation so it survives every one
     // that follows — the engine settles on its signals instead of on sleeps.
