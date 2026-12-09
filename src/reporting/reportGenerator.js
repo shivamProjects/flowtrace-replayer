@@ -2090,7 +2090,11 @@ class ReportGenerator {
     const sections = require("./reportSections");
     const { prepareEvidenceManifest, renderEvidencePages } = require("./reportEvidence");
 
-    const profile = resolveProfile(options.profile);
+    const baseProfile = resolveProfile(options.profile);
+    const profile = {
+      ...baseProfile,
+      enableTargetCrop: options.enableTargetCrop === true,
+    };
     const model = buildReportModel(executionData, { profile: profile.name });
     await this.createReportDirectory();
 
@@ -2123,7 +2127,7 @@ class ReportGenerator {
         doc.pipe(stream);
 
         // 1. Executive summary + inline Failure Analysis callout + optional Contents index
-        sections.renderExecutiveSummary(doc, model, manifest, sectionTracker);
+        sections.renderExecutiveSummary(doc, model, manifest, sectionTracker, profile);
 
         // 2. Execution analysis (phase timings, slowest executed steps)
         if (profile.includeAnalysis) {
@@ -2142,7 +2146,7 @@ class ReportGenerator {
         renderEvidencePages(doc, manifest, model, sectionTracker);
 
         // 6. Execution parameters, audit trail, technical metadata & inventory
-        sections.renderExecutionParameters(doc, model, profile);
+        sections.renderExecutionParameters(doc, model, profile, sectionTracker);
         sections.renderAuditAndIntegrity(doc, model, manifest, profile, sectionTracker);
 
         // Stamp exact section page numbers into Page 1 Contents index + footers across all pages
