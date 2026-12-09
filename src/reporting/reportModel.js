@@ -1,9 +1,8 @@
 /**
  * FlowTrace PDF Report V2 — Canonical ReportModel & Sanitization
  *
- * Single source of truth for execution metrics, status mapping, phase grouping,
- * and secret redaction. Never fabricates missing data or defaults unknown steps
- * to passed.
+ * Single source of truth for execution metrics, planned-vs-actual step
+ * reconciliation (R37), status mapping, phase grouping, and secret redaction.
  */
 
 const SECRET_KEY_RE =
@@ -135,11 +134,60 @@ function sanitizeLocator(rawLocator) {
   return str;
 }
 
+/**
+ * R37: Reconcile planned steps (plannedSteps / normalizedSteps) with actual execution
+ * results (results[]) by stable stepIndex/id so omitted results become UNEXECUTED.
+ */
+function reconcilePlannedAndActualSteps(executionData) {
+  const planned = Array.isArray(executionData.plannedSteps)
+    ? executionData.plannedSteps
+    : Array.isArray(executionData.normalizedSteps)
+      ? executionData.normalizedSteps
+      : [];
+  const actual = Array.isArray(executionData.results) ? executionData.results : [];
+
+  if (planned.length === 0) return actual;
+  if (actual.length === 0) {
+    return planned.map((p, idx) => ({
+      ...p,
+      stepIndex: Number.isFinite(Number(p.stepIndex)) ? Number(p.stepIndex) : idx,
+      status: p.status || 'unexecuted',
+    }));
+  }
+
+  const actualByIndex = new Map();
+  actual.forEach((a, idx) => {
+    const key = Number.isFinite(Number(a.stepIndex)) ? Number(a.stepIndex) : idx;
+    actualByIndex.set(key, a);
+  });
+
+  const merged = planned.map((p, idx) => {
+    const stepIndex = Number.isFinite(Number(p.stepIndex)) ? Number(p.stepIndex) : idx;
+    const matched = actualByIndex.get(stepIndex);
+    if (matched) {
+      actualByIndex.delete(stepIndex);
+      return { ...p, ...matched, stepIndex };
+    }
+    return {
+      ...p,
+      stepIndex,
+      status: 'unexecuted',
+      durationMs: null,
+      screenshotFile: null,
+    };
+  });
+
+  // Append any extra actual results beyond planned indices
+  for (const [stepIndex, extra] of actualByIndex.entries()) {
+    merged.push({ ...extra, stepIndex });
+  }
+  merged.sort((a, b) => a.stepIndex - b.stepIndex);
+  return merged;
+}
+
 function buildReportModel(executionData = {}, options = {}) {
   const runStatus = normalizeRunStatus(executionData.status);
-  const rawResults = Array.isArray(executionData.results) ? executionData.results : [];
-  const rawNormalized = Array.isArray(executionData.normalizedSteps) ? executionData.normalizedSteps : [];
-  const sourceSteps = rawResults.length > 0 ? rawResults : rawNormalized;
+  const sourceSteps = reconcilePlannedAndActualSteps(executionData);
 
   const steps = sourceSteps.map((s, idx) => {
     const stepIndex = Number.isFinite(Number(s.stepIndex)) ? Number(s.stepIndex) : idx;
@@ -188,19 +236,19 @@ function buildReportModel(executionData = {}, options = {}) {
       error: s.error ? redactTextSecrets(s.error) : null,
       expected: s.expected ? redactTextSecrets(s.expected) : null,
       actual: s.actual ? redactTextSecrets(s.actual) : null,
+      targetRect: s.targetRect && typeof s.targetRect === 'object' ? s.targetRect : null,
       screenshotFile: s.screenshotFile !== undefined ? s.screenshotFile : `step_${stepIndex}.png`,
       checkpoint: Boolean(s.checkpoint),
     };
   });
 
   const plannedSteps = Number.isFinite(Number(executionData.plannedStepCount))
-    ? Number(executionData.plannedStepCount)
+    ? Math.max(Number(executionData.plannedStepCount), steps.length)
     : steps.length;
   const passedCount = steps.filter((s) => s.status === 'passed').length;
   const failedCount = steps.filter((s) => s.status === 'failed').length;
   const skippedCount = steps.filter((s) => s.status === 'skipped').length;
   const unknownCount = steps.filter((s) => s.status === 'unknown').length;
-  // R06 / R14: executedSteps counts only attempted steps (passed + failed + unknown), never unexecuted/skipped
   const executedSteps = passedCount + failedCount + unknownCount;
   const unexecutedCount = Math.max(
     steps.filter((s) => s.status === 'unexecuted').length,
@@ -215,7 +263,6 @@ function buildReportModel(executionData = {}, options = {}) {
   const executedPassRate = executedTerminal > 0 ? Math.round((passedCount / executedTerminal) * 100) : null;
   const executionCoverage = plannedSteps > 0 ? Math.round((executedSteps / plannedSteps) * 100) : null;
 
-  // R10: Phase grouping only when authoritative phase metadata exists, with separate planned/attempted/passed/failed counts
   const hasPhaseMetadata = steps.some((s) => Boolean(s.phase));
   const phases = [];
   if (hasPhaseMetadata) {
@@ -260,7 +307,6 @@ function buildReportModel(executionData = {}, options = {}) {
     phases.push(...map.values());
   }
 
-  // R09: Exclude unexecuted and skipped steps from slowest-step performance analysis
   const slowestSteps = [...steps]
     .filter((s) => s.status !== 'unexecuted' && s.status !== 'skipped' && s.durationMs !== null)
     .sort((a, b) => b.durationMs - a.durationMs)
@@ -268,7 +314,6 @@ function buildReportModel(executionData = {}, options = {}) {
 
   const failedSteps = steps.filter((s) => s.status === 'failed');
 
-  // R13: Distinguish total wall-clock time, measured step sum, and unattributed overhead
   const hasAnyStepDuration = steps.some((s) => s.durationMs !== null);
   const measuredStepMs = hasAnyStepDuration
     ? steps.reduce((acc, s) => acc + (s.durationMs || 0), 0)
@@ -284,14 +329,12 @@ function buildReportModel(executionData = {}, options = {}) {
       ? durationMs - measuredStepMs
       : null;
 
-  // Business outputs (sanitized)
   const rawOutputs =
     executionData.outputs && typeof executionData.outputs === 'object'
       ? sanitizeRecord(executionData.outputs)
       : {};
   const outputs = Object.entries(rawOutputs).filter(([, v]) => v !== undefined);
 
-  // Parameters (sanitized)
   let rawParams = executionData.scriptParameters || executionData.parameters || null;
   if (typeof rawParams === 'string') {
     try {
@@ -391,6 +434,7 @@ function buildReportModel(executionData = {}, options = {}) {
 
 module.exports = {
   buildReportModel,
+  reconcilePlannedAndActualSteps,
   normalizeRunStatus,
   sanitizeUrl,
   sanitizeRecord,

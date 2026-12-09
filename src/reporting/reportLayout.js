@@ -99,10 +99,11 @@ function ensurePageSpace(doc, requiredHeight) {
   return doc.y;
 }
 
-function addBookmark(doc, title, destName = null) {
+function addBookmark(doc, title, destName = null, destY = null) {
   if (destName) {
     try {
-      doc.addNamedDestination(destName);
+      const yCoord = Math.max(0, (destY ?? doc.y) - 8);
+      doc.addNamedDestination(destName, 'XYZ', PAGE.marginLeft, yCoord, null);
     } catch {
       // Ignore duplicate destination
     }
@@ -116,10 +117,11 @@ function addBookmark(doc, title, destName = null) {
   }
 }
 
-function drawSectionTitle(doc, title, subtitle = null, destName = null) {
+function drawSectionTitle(doc, title, subtitle = null, destName = null, destY = null) {
   if (destName) {
     try {
-      doc.addNamedDestination(destName);
+      const yCoord = Math.max(0, (destY ?? doc.y) - 8);
+      doc.addNamedDestination(destName, 'XYZ', PAGE.marginLeft, yCoord, null);
     } catch {
       // Ignore duplicate
     }
@@ -169,30 +171,39 @@ function drawKpiRow(doc, cards, y) {
 }
 
 /**
- * R27: Measured 2-column key-value grid that wraps long URLs/IDs cleanly.
+ * R29: Measured 2-column key-value grid that measures both label and value heights
+ * so wrapped multiline URLs/IDs never overlap subsequent rows.
  */
 function drawKeyValueGrid(doc, pairs, y) {
   const colW = PAGE.contentWidth / 2;
+  const textW = colW - 16;
   let cy = y;
 
   for (let i = 0; i < pairs.length; i += 2) {
     const left = pairs[i];
     const right = pairs[i + 1];
 
-    doc.font(FONTS.bold).fontSize(8.5);
-    const leftH = left ? doc.heightOfString(String(left[1] ?? '—'), { width: colW - 14 }) : 12;
-    const rightH = right ? doc.heightOfString(String(right[1] ?? '—'), { width: colW - 14 }) : 12;
-    const rowH = Math.max(26, Math.ceil(Math.max(leftH, rightH)) + 16);
+    doc.font(FONTS.regular).fontSize(7.5);
+    const leftLabelH = left ? doc.heightOfString(String(left[0] ?? ''), { width: textW }) : 0;
+    const rightLabelH = right ? doc.heightOfString(String(right[0] ?? ''), { width: textW }) : 0;
+    const labelH = Math.max(9.5, Math.ceil(Math.max(leftLabelH, rightLabelH)));
 
+    doc.font(FONTS.bold).fontSize(8.5);
+    const leftValH = left ? doc.heightOfString(String(left[1] ?? '—'), { width: textW }) : 0;
+    const rightValH = right ? doc.heightOfString(String(right[1] ?? '—'), { width: textW }) : 0;
+    const valH = Math.max(11, Math.ceil(Math.max(leftValH, rightValH)));
+
+    const rowH = Math.max(26, labelH + 3 + valH + 10);
+    doc.y = cy;
     cy = ensurePageSpace(doc, rowH);
 
     if (left) {
-      doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(left[0], PAGE.marginLeft, cy, { width: colW - 14 });
-      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(left[1] ?? '—'), PAGE.marginLeft, cy + 10, { width: colW - 14 });
+      doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(String(left[0] ?? ''), PAGE.marginLeft, cy, { width: textW });
+      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(left[1] ?? '—'), PAGE.marginLeft, cy + labelH + 3, { width: textW });
     }
     if (right) {
-      doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(right[0], PAGE.marginLeft + colW, cy, { width: colW - 14 });
-      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(right[1] ?? '—'), PAGE.marginLeft + colW, cy + 10, { width: colW - 14 });
+      doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(String(right[0] ?? ''), PAGE.marginLeft + colW, cy, { width: textW });
+      doc.font(FONTS.bold).fontSize(8.5).fillColor(COLORS.text).text(String(right[1] ?? '—'), PAGE.marginLeft + colW, cy + labelH + 3, { width: textW });
     }
     cy += rowH;
   }
@@ -200,17 +211,23 @@ function drawKeyValueGrid(doc, pairs, y) {
   return cy;
 }
 
-function drawTable(doc, { columns, rows, keepShortTogether = true }) {
+function drawTable(doc, { columns, rows, keepShortTogether = true, continuationLabel = null }) {
   const headerH = 20;
   const rowPadY = 5;
+  const groupHeaderH = 22;
   const maxY = PAGE.height - PAGE.marginBottom;
 
   const measureRow = (row) => {
+    if (row.isGroupHeader) return groupHeaderH;
     let maxTextH = 11;
     for (const col of columns) {
       const val = String(row[col.key] ?? '—');
       doc.font(col.font || FONTS.regular).fontSize(col.fontSize || 8.5);
-      const h = doc.heightOfString(val, { width: col.width - 10 });
+      let h = doc.heightOfString(val, { width: col.width - 10 });
+      if (col.subtitleKey && row[col.subtitleKey]) {
+        doc.font(FONTS.regular).fontSize(7.2);
+        h += 2 + doc.heightOfString(String(row[col.subtitleKey]), { width: col.width - 10 });
+      }
       if (h > maxTextH) maxTextH = h;
     }
     return Math.max(20, Math.ceil(maxTextH) + rowPadY * 2);
@@ -254,12 +271,41 @@ function drawTable(doc, { columns, rows, keepShortTogether = true }) {
     const rowH = measureRow(row);
     if (y + rowH > maxY) {
       y = addPage(doc);
+      if (continuationLabel) {
+        doc.font(FONTS.bold).fontSize(9.5).fillColor(COLORS.textSecondary).text(continuationLabel, PAGE.marginLeft, y);
+        y += 16;
+      }
       y = drawTableHeader(y);
+    }
+
+    if (row.isGroupHeader) {
+      doc.roundedRect(PAGE.marginLeft, y + 2, PAGE.contentWidth, groupHeaderH - 4, 3).fill(COLORS.brandSoft);
+      doc
+        .font(FONTS.bold)
+        .fontSize(8)
+        .fillColor(COLORS.brand)
+        .text(String(row.phaseTitle || ''), PAGE.marginLeft + 8, y + 6, { width: PAGE.contentWidth * 0.6 });
+      if (row.phaseSummary) {
+        doc
+          .font(FONTS.regular)
+          .fontSize(7.5)
+          .fillColor(COLORS.brand)
+          .text(String(row.phaseSummary), PAGE.marginLeft + 8, y + 6.5, {
+            width: PAGE.contentWidth - 16,
+            align: 'right',
+          });
+      }
+      y += groupHeaderH;
+      continue;
+    }
+
+    if (row.rowBg) {
+      doc.rect(PAGE.marginLeft, y, PAGE.contentWidth, rowH).fill(row.rowBg);
     }
 
     if (row.destName) {
       try {
-        doc.addNamedDestination(row.destName);
+        doc.addNamedDestination(row.destName, 'XYZ', PAGE.marginLeft, Math.max(0, y - 6), null);
       } catch {
         // Ignore duplicate
       }
@@ -280,6 +326,18 @@ function drawTable(doc, { columns, rows, keepShortTogether = true }) {
           goTo: targetDest,
           underline: Boolean(targetDest),
         });
+
+      if (col.subtitleKey && row[col.subtitleKey]) {
+        doc.font(col.font || FONTS.regular).fontSize(col.fontSize || 8.5);
+        const primaryH = doc.heightOfString(val, { width: col.width - 10 });
+        doc
+          .font(FONTS.regular)
+          .fontSize(7.2)
+          .fillColor(COLORS.textMuted)
+          .text(String(row[col.subtitleKey]), cx + 5, y + rowPadY + primaryH + 1.5, {
+            width: col.width - 10,
+          });
+      }
       cx += col.width;
     }
 

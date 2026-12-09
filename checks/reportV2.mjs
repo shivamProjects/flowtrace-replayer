@@ -158,6 +158,84 @@ try {
   assert.equal(failPub.cleanedUp, false);
   assert.equal(fs.existsSync(failDir), true);
   pass('reportV2/R23-R24-fail-closed-upload-target-and-retains-on-failure');
+
+  // 6. R30 Immutable evidence counts + R32 Named destinations & GoTo link verification + R37 Partial step reconciliation
+  const r3ShotDir = path.join(tmpDir, 'exec-r3');
+  fs.mkdirSync(r3ShotDir, { recursive: true });
+  fs.writeFileSync(path.join(r3ShotDir, 'img_a.png'), pngStub);
+  fs.writeFileSync(path.join(r3ShotDir, 'img_b.png'), Buffer.concat([pngStub, Buffer.from('\x00')]));
+
+  const planned180 = Array.from({ length: 180 }, (_, i) => ({
+    stepIndex: i,
+    action: i % 2 === 0 ? 'click' : 'fill',
+    description: `Planned step ${i + 1}`,
+    phase: i < 60 ? 'Phase 1' : i < 120 ? 'Phase 2' : 'Phase 3',
+  }));
+  const actual45 = Array.from({ length: 45 }, (_, i) => ({
+    stepIndex: i,
+    action: i % 2 === 0 ? 'click' : 'fill',
+    description: `Planned step ${i + 1}`,
+    phase: 'Phase 1',
+    status: i === 44 ? 'failed' : 'passed',
+    durationMs: 250,
+    screenshotFile: i % 2 === 0 ? 'img_a.png' : 'img_b.png',
+    targetRect: i === 1 ? { x: 10, y: 10, width: 40, height: 20 } : undefined,
+  }));
+
+  const genR3 = new ReportGenerator('exec-r3', 'run-r3', 'R3-CHK', tmpDir);
+  const t0 = Date.now();
+  const outR3 = await genR3.generateV2PDFReport({
+    executionId: 'exec-r3',
+    runId: 'run-r3',
+    scriptCode: 'R3-CHK',
+    scriptName: 'Round 3 Verification Run',
+    status: 'FAILED',
+    environmentUrl: 'https://very-long-enterprise-host.example.com/fscmUI/faces/FuseWelcome?org=VisionOperations&mode=test&cluster=us-west-2',
+    plannedSteps: planned180,
+    results: actual45,
+  });
+  const genMs = Date.now() - t0;
+  const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+
+  // R37 assertions
+  assert.equal(outR3.model.metrics.plannedSteps, 180);
+  assert.equal(outR3.model.metrics.executedSteps, 45);
+  assert.equal(outR3.model.metrics.unexecutedCount, 135);
+  assert.equal(outR3.model.steps.length, 180);
+  assert.equal(outR3.model.steps[179].status, 'unexecuted');
+
+  // R30 assertions
+  assert.equal(outR3.manifest.counts.distinctImages, 2);
+  assert.equal(outR3.manifest.counts.stepsWithEvidence, 45);
+  assert.equal(outR3.manifest.counts.duplicateReferences, 43);
+
+  // R32 PDF /GoTo -> /Dests verification
+  const pdfText = fs.readFileSync(outR3.pdfPath).toString('latin1');
+  const destMatches = new Set([...pdfText.matchAll(/\(([a-zA-Z0-9_-]+)\)\s+\[\d+\s+\d+\s+R\s+\/XYZ/g)].map((m) => m[1]));
+  const gotoMatches = new Set([...pdfText.matchAll(/\/S\s+\/GoTo\s+\/D\s+\(([^)]+)\)/g)].map((m) => m[1]));
+  assert.ok(destMatches.has('section_evidence'), 'R32: section_evidence named destination exists');
+  assert.ok(destMatches.has('section_step_details'), 'R32: section_step_details named destination exists');
+  assert.ok(gotoMatches.size > 0, 'R32: PDF contains /GoTo links');
+  for (const target of gotoMatches) {
+    assert.ok(destMatches.has(target), `R32: /GoTo target "${target}" exists in /Dests`);
+  }
+
+  // R29 key-value grid non-overlapping Y check
+  const layout = require('../src/reporting/reportLayout');
+  const PDFDocument = require('pdfkit');
+  const probeDoc = new PDFDocument({ size: 'A4', margin: 0 });
+  const endY = layout.drawKeyValueGrid(
+    probeDoc,
+    [
+      ['Target URL', 'https://fa-prod-mirror-uswest2-cluster-a.oraclecloud.example.com/fscmUI/faces/FuseWelcome?fndGlobalItemNodeId=itemNode_payables_invoices&sessionLocale=en-US&orgUnit=VisionOperationsUS1'],
+      ['Wall-Clock / Step Sum', '8m 42s total · 4m 10s steps'],
+    ],
+    100,
+  );
+  assert.ok(endY > 155, `R29: wrapped Target URL expands grid height cleanly (endY=${endY})`);
+  assert.ok(genMs < 15000, `Performance: 180-step PDF generated in ${genMs}ms`);
+  console.log(`info  180-step R3 PDF: ${outR3.pageCount} pages, ${genMs}ms, RSS ${rssMb}MB, ${gotoMatches.size} verified /GoTo links`);
+  pass('reportV2/R29-R30-R32-R37-destinations-counts-reconciliation-and-perf');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

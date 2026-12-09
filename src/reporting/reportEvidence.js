@@ -20,10 +20,6 @@ const EVIDENCE_STATES = {
   REDACTED: 'Redacted',
 };
 
-/**
- * R21: Strict screenshot path containment inside screenshotDir.
- * Rejects path traversal, unexpected absolute paths, and symlinks.
- */
 function resolveContainedScreenshotPath(screenshotDir, screenshotFile) {
   if (!screenshotDir || !screenshotFile) return { ok: false, reason: 'missing_path' };
   const raw = String(screenshotFile);
@@ -85,6 +81,32 @@ async function encodeScreenshot(filePath, precomputedRaw = null, precomputedSha 
   };
 }
 
+/**
+ * R36: Optional target-area detail crop derived from recorded element coordinates.
+ * Preserves the full original capture intact and returns null if coordinates are invalid.
+ */
+async function createTargetDetailCrop(filePath, targetRect) {
+  if (!filePath || !targetRect || !fs.existsSync(filePath)) return null;
+  const { x, y, width, height } = targetRect;
+  if (![x, y, width, height].every((v) => Number.isFinite(Number(v)) && Number(v) > 0)) {
+    return null;
+  }
+  try {
+    const meta = await sharp(filePath).metadata();
+    if (!meta.width || !meta.height) return null;
+    const pad = 40;
+    const left = Math.max(0, Math.floor(Number(x) - pad));
+    const top = Math.max(0, Math.floor(Number(y) - pad));
+    const cropW = Math.min(meta.width - left, Math.ceil(Number(width) + pad * 2));
+    const cropH = Math.min(meta.height - top, Math.ceil(Number(height) + pad * 2));
+    if (cropW < 20 || cropH < 20) return null;
+    const buf = await sharp(filePath).extract({ left, top, width: cropW, height: cropH }).png().toBuffer();
+    return { buffer: buf, width: cropW, height: cropH };
+  } catch {
+    return null;
+  }
+}
+
 function selectStepIdsForProfile(model, profile) {
   if (profile.screenshotMode === 'failures-and-checkpoints') {
     const set = new Set();
@@ -106,8 +128,7 @@ function highestSeverity(steps) {
 }
 
 /**
- * R15/R16/R17/R26: Deduplicate image bytes without losing step severity or context,
- * separate evidence states, and avoid retaining unnecessary duplicate buffers.
+ * R30: Separate immutable distinct-image count from step-level reference counts.
  */
 async function prepareEvidenceManifest(model, screenshotDir, profile) {
   const includedSet = selectStepIdsForProfile(model, profile);
@@ -162,7 +183,6 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
       if (group) {
         group.associatedSteps.push(step);
         group.severity = highestSeverity(group.associatedSteps);
-        group.state = EVIDENCE_STATES.SHARED;
         entries.push({
           evidenceId: group.evidenceId,
           destName: group.destName,
@@ -185,6 +205,7 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
         }
         const evidenceId = `E-${String(evidenceSeq).padStart(3, '0')}`;
         evidenceSeq += 1;
+        const targetCrop = step.targetRect ? await createTargetDetailCrop(contained.path, step.targetRect) : null;
         group = {
           evidenceId,
           destName: `ev_${evidenceId}`,
@@ -195,8 +216,8 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
           width: encoded.width,
           height: encoded.height,
           sha256: encoded.sha256,
-          // R26: only cache encoded buffer for small/medium sets; release after rendering
           encodedBuffer: encoded.buffer,
+          targetCrop,
           associatedSteps: [step],
           severity: highestSeverity([step]),
         };
@@ -214,7 +235,6 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
     }
   }
 
-  // R16: Prioritize failed & healed evidence cards first, then chronological order
   const uniqueGroups = Array.from(hashToGroup.values()).sort((a, b) => {
     const rank = (sev) => (sev === 'FAILED' ? 0 : sev === 'HEALED' ? 1 : 2);
     const diff = rank(a.severity) - rank(b.severity);
@@ -222,7 +242,6 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
   });
 
   const missingOrUnreadable = entries.filter((e) => e.missing);
-
   const stepToEvidence = new Map();
   for (const e of entries) {
     if (e.evidenceId && e.destName) {
@@ -234,14 +253,21 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
     }
   }
 
+  const distinctImages = uniqueGroups.length;
+  const stepsWithEvidence = entries.filter(
+    (e) => e.state === EVIDENCE_STATES.CAPTURED || e.state === EVIDENCE_STATES.SHARED,
+  ).length;
+  const duplicateReferences = Math.max(0, stepsWithEvidence - distinctImages);
+
   return {
     entries,
     uniqueImages: uniqueGroups,
     missingOrUnreadable,
     stepToEvidence,
     counts: {
-      captured: entries.filter((e) => e.state === EVIDENCE_STATES.CAPTURED).length,
-      shared: entries.filter((e) => e.state === EVIDENCE_STATES.SHARED).length,
+      distinctImages,
+      stepsWithEvidence,
+      duplicateReferences,
       missingExpected: entries.filter((e) => e.state === EVIDENCE_STATES.MISSING_EXPECTED).length,
       notApplicable: entries.filter((e) => e.state === EVIDENCE_STATES.NOT_APPLICABLE).length,
       excluded: entries.filter((e) => e.state === EVIDENCE_STATES.EXCLUDED).length,
@@ -251,19 +277,24 @@ async function prepareEvidenceManifest(model, screenshotDir, profile) {
 }
 
 /**
- * R04 / R15 / R16 / R19 / R20: Content-fit evidence cards derived from actual image
- * aspect ratio, bounded associated-step previews, and bidirectional step links.
+ * R28 / R32 / R36: Adaptive 2-per-page ordinary screenshot cards, compact shared
+ * reference footer, optional target-area detail crop, and exact XYZ destinations.
  */
-function renderEvidencePages(doc, manifest, model) {
+function renderEvidencePages(doc, manifest, model, sectionTracker = null) {
   const cards = [...manifest.uniqueImages, ...manifest.missingOrUnreadable];
   if (cards.length === 0) return;
 
-  layout.ensurePageSpace(doc, 160);
-  layout.addBookmark(doc, 'Visual Execution Evidence');
+  layout.ensurePageSpace(doc, 140);
+  const sectionPage = doc.bufferedPageRange().count;
+  const sectionY = doc.y;
+  if (sectionTracker?.sections) sectionTracker.sections.set('section_evidence', { pageNum: sectionPage, y: sectionY });
+  layout.addBookmark(doc, 'Visual Execution Evidence', 'section_evidence', sectionY);
   layout.drawSectionTitle(
     doc,
     'Visual Execution Evidence',
-    `${manifest.uniqueImages.length} unique screenshot(s) · ${manifest.counts.missingExpected} missing expected capture(s) · ${manifest.counts.notApplicable} N/A (unexecuted/skipped)`,
+    `${manifest.counts.distinctImages} distinct image(s) · ${manifest.counts.stepsWithEvidence} step record(s) with evidence (${manifest.counts.duplicateReferences} duplicate reference(s))`,
+    'section_evidence',
+    sectionY,
   );
 
   for (const item of cards) {
@@ -274,33 +305,29 @@ function renderEvidencePages(doc, manifest, model) {
 
     const isFailed = item.severity === 'FAILED' || primaryStep.status === 'failed';
     const isHealed = item.severity === 'HEALED' || primaryStep.healed;
+    const associated = item.associatedSteps || [primaryStep];
 
-    // R04: Measure exact card height from scaled image aspect ratio + diagnostics + bounded step preview
-    const imgMaxW = PAGE.contentWidth - 24;
-    const maxAllowedImgH = isFailed ? 360 : 250;
+    const imgMaxW = item.targetCrop ? (PAGE.contentWidth - 32) * 0.56 : PAGE.contentWidth - 24;
+    const maxAllowedImgH = isFailed ? 320 : 215;
     let scaledImgH = 0;
     if (!item.missing && item.width && item.height) {
       scaledImgH = Math.min(maxAllowedImgH, Math.round(imgMaxW * (item.height / item.width)));
     }
 
-    const associated = item.associatedSteps || [primaryStep];
-    const previewSteps = associated.slice(0, 4);
-    const extraCount = Math.max(0, associated.length - previewSteps.length);
-
     let diagH = 0;
     if (isFailed && (primaryStep.expected || primaryStep.actual || primaryStep.error)) {
-      diagH = 34;
+      diagH = 30;
     }
-    const assocH = associated.length > 1 ? 16 + previewSteps.length * 13 + (extraCount > 0 ? 14 : 0) : 0;
-    const cardHeight = item.missing
-      ? 68
-      : 34 + scaledImgH + 8 + diagH + assocH + 24;
 
-    layout.ensurePageSpace(doc, cardHeight + 10);
+    const cardHeight = item.missing
+      ? 62
+      : 28 + scaledImgH + 6 + diagH + 22;
+
+    layout.ensurePageSpace(doc, cardHeight + 8);
     const startY = doc.y;
 
     try {
-      doc.addNamedDestination(item.destName);
+      doc.addNamedDestination(item.destName, 'XYZ', PAGE.marginLeft, Math.max(0, startY - 6), null);
     } catch {
       // Ignore duplicate destination
     }
@@ -310,25 +337,24 @@ function renderEvidencePages(doc, manifest, model) {
       .lineWidth(0.75)
       .fillAndStroke('#FFFFFF', isFailed ? COLORS.failed : COLORS.border);
 
-    // Header
-    doc.roundedRect(PAGE.marginLeft + 10, startY + 9, 32, 16, 4).fill(COLORS.brandSoft);
+    // Compact header
     doc
       .font(FONTS.bold)
-      .fontSize(8)
+      .fontSize(8.5)
       .fillColor(COLORS.brand)
-      .text(primaryStep.code, PAGE.marginLeft + 10, startY + 13, { width: 32, align: 'center' });
+      .text(item.evidenceId, PAGE.marginLeft + 10, startY + 8, { width: 34 });
 
     doc
       .font(FONTS.bold)
       .fontSize(9.5)
       .fillColor(COLORS.text)
-      .text(primaryStep.description, PAGE.marginLeft + 50, startY + 11, {
-        width: PAGE.contentWidth - 138,
+      .text(primaryStep.description, PAGE.marginLeft + 44, startY + 7, {
+        width: PAGE.contentWidth - 130,
         ellipsis: true,
       });
 
     const pillLabel = isFailed ? 'FAILED' : isHealed ? 'HEALED' : primaryStep.status.toUpperCase();
-    layout.drawStatusPill(doc, pillLabel, PAGE.marginLeft + PAGE.contentWidth - 76, startY + 8, 66);
+    layout.drawStatusPill(doc, pillLabel, PAGE.marginLeft + PAGE.contentWidth - 76, startY + 6, 66);
 
     if (item.missing) {
       doc
@@ -338,88 +364,86 @@ function renderEvidencePages(doc, manifest, model) {
         .text(
           `${item.state} (${primaryStep.screenshotFile || 'no file'}) — step status: ${primaryStep.status}`,
           PAGE.marginLeft + 12,
-          startY + 36,
+          startY + 32,
         );
     } else {
-      let cy = startY + 32;
+      let cy = startY + 28;
       if (item.encodedBuffer) {
         doc.image(item.encodedBuffer, PAGE.marginLeft + 12, cy, {
           fit: [imgMaxW, scaledImgH],
           align: 'center',
           valign: 'center',
         });
-        // R26: release buffer after embedding into PDFKit stream
         item.encodedBuffer = null;
       }
-      cy += scaledImgH + 8;
+
+      if (item.targetCrop) {
+        const cropX = PAGE.marginLeft + 12 + imgMaxW + 8;
+        const cropW = PAGE.contentWidth - 24 - imgMaxW - 8;
+        doc.roundedRect(cropX, cy, cropW, scaledImgH, 4).lineWidth(0.5).strokeColor(COLORS.brand).stroke();
+        doc.image(item.targetCrop.buffer, cropX + 4, cy + 4, {
+          fit: [cropW - 8, scaledImgH - 18],
+          align: 'center',
+          valign: 'center',
+        });
+        doc
+          .font(FONTS.bold)
+          .fontSize(6.5)
+          .fillColor(COLORS.brand)
+          .text('Target-area detail', cropX + 4, cy + scaledImgH - 11, { width: cropW - 8, align: 'center' });
+        item.targetCrop = null;
+      }
+
+      cy += scaledImgH + 6;
 
       if (diagH > 0) {
         if (primaryStep.expected || primaryStep.actual) {
           doc
             .font(FONTS.bold)
-            .fontSize(8)
+            .fontSize(7.5)
             .fillColor(COLORS.text)
-            .text(`Expected: ${primaryStep.expected || '—'}`, PAGE.marginLeft + 12, cy, { width: imgMaxW, ellipsis: true });
+            .text(`Expected: ${primaryStep.expected || '—'}`, PAGE.marginLeft + 12, cy, { width: PAGE.contentWidth - 24, ellipsis: true });
           doc
             .font(FONTS.regular)
-            .fontSize(8)
+            .fontSize(7.5)
             .fillColor(COLORS.failed)
-            .text(`Actual: ${primaryStep.actual || primaryStep.error || '—'}`, PAGE.marginLeft + 12, cy + 12, { width: imgMaxW, ellipsis: true });
+            .text(`Actual: ${primaryStep.actual || primaryStep.error || '—'}`, PAGE.marginLeft + 12, cy + 11, { width: PAGE.contentWidth - 24, ellipsis: true });
         } else if (primaryStep.error) {
           doc
             .font(FONTS.regular)
-            .fontSize(8)
+            .fontSize(7.5)
             .fillColor(COLORS.failed)
-            .text(primaryStep.error, PAGE.marginLeft + 12, cy, { width: imgMaxW, ellipsis: true });
+            .text(primaryStep.error, PAGE.marginLeft + 12, cy, { width: PAGE.contentWidth - 24, ellipsis: true });
         }
         cy += diagH;
       }
 
-      // R15: Bounded associated-step preview (never 60 comma-separated numbers!)
+      // Compact single-line footer (R28/R32)
+      const footY = startY + cardHeight - 15;
+      const refText =
+        associated.length > 1
+          ? `Referenced by ${associated.length} steps`
+          : `Step ${primaryStep.code}`;
+      doc.font(FONTS.regular).fontSize(7.5).fillColor(COLORS.textMuted).text(refText, PAGE.marginLeft + 12, footY);
+
       if (associated.length > 1) {
         doc
-          .font(FONTS.bold)
+          .font(FONTS.regular)
           .fontSize(7.5)
-          .fillColor(COLORS.textMuted)
-          .text(`Shared screenshot · Referenced by ${associated.length} executed steps:`, PAGE.marginLeft + 12, cy);
-        cy += 12;
-        for (const s of previewSteps) {
-          const stLabel = s.healed ? `${s.status.toUpperCase()} · Healed` : s.status.toUpperCase();
-          doc
-            .font(FONTS.regular)
-            .fontSize(7.5)
-            .fillColor(COLORS.textSecondary)
-            .text(`Step ${s.code} · ${s.description} (${stLabel})`, PAGE.marginLeft + 18, cy, {
-              width: imgMaxW - 12,
-              ellipsis: true,
-            });
-          cy += 13;
-        }
-        if (extraCount > 0) {
-          doc
-            .font(FONTS.oblique)
-            .fontSize(7.5)
-            .fillColor(COLORS.link)
-            .text(`+ ${extraCount} additional step(s) — see Step Execution Details`, PAGE.marginLeft + 18, cy, {
-              goTo: 'section_step_details',
-              underline: true,
-            });
-        }
+          .fillColor(COLORS.link)
+          .text('View associated steps', PAGE.marginLeft, footY, {
+            width: PAGE.contentWidth,
+            align: 'center',
+            goTo: 'section_step_details',
+            underline: true,
+          });
       }
-
-      // Card footer with Evidence ID & Back-link to step
-      const footY = startY + cardHeight - 16;
-      doc
-        .font(FONTS.bold)
-        .fontSize(7.5)
-        .fillColor(COLORS.textSecondary)
-        .text(`${item.evidenceId} · sha256:${item.sha256.slice(0, 12)}`, PAGE.marginLeft + 12, footY);
 
       doc
         .font(FONTS.regular)
         .fontSize(7.5)
         .fillColor(COLORS.link)
-        .text(`Back to step ${primaryStep.code}`, PAGE.marginLeft, footY, {
+        .text(`Step ${primaryStep.code}`, PAGE.marginLeft, footY, {
           width: PAGE.contentWidth - 12,
           align: 'right',
           goTo: primaryStep.destName,
@@ -427,13 +451,10 @@ function renderEvidencePages(doc, manifest, model) {
         });
     }
 
-    doc.y = startY + cardHeight + 10;
+    doc.y = startY + cardHeight + 8;
   }
 }
 
-/**
- * R23 / R24 / R25: Fail-closed upload-target validation & durable cleanup lifecycle.
- */
 async function publishReportArtifacts({
   pdfPath,
   runId,
@@ -500,6 +521,7 @@ module.exports = {
   EVIDENCE_STATES,
   resolveContainedScreenshotPath,
   encodeScreenshot,
+  createTargetDetailCrop,
   prepareEvidenceManifest,
   renderEvidencePages,
   publishReportArtifacts,
