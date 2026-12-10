@@ -23,13 +23,22 @@ const express = require('express');
 const cors = require('cors');
 
 const replayRoutes = require('./routes/replay.routes');
+const requestLogger = require('./middleware/requestLogger');
+const logger = require('./services/logger');
+const {
+  loadRuntimeConfig,
+  getCorsOptions,
+  getMaskedConfigSummary,
+} = require('./config/runtimeConfig');
 
+const runtimeConfig = loadRuntimeConfig();
 const app = express();
 
-app.use(cors());
+app.use(cors(getCorsOptions(runtimeConfig)));
 // Resolved recordings can be large.
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(requestLogger);
 
 app.get('/', (req, res) => {
   res.json({
@@ -45,10 +54,22 @@ app.get('/health', (req, res) => {
   res.json({
     success: true,
     service: 'flowtrace-replayer',
+    env: runtimeConfig.env,
     uptime: process.uptime(),
     // Say plainly whether this instance can accept work. A process that is
     // listening but will 503 every dispatch is the failure mode worth
     // surfacing here — see requireServiceToken in routes/replay.routes.js.
+    acceptingDispatch: Boolean(process.env.REPLAYER_SERVICE_TOKEN),
+  });
+});
+
+// Readiness probe for separate-server load balancers / Kubernetes.
+app.get('/ready', (req, res) => {
+  const ready = !shuttingDown && Boolean(process.env.REPLAYER_SERVICE_TOKEN);
+  res.status(ready ? 200 : 503).json({
+    ready,
+    shuttingDown,
+    env: runtimeConfig.env,
     acceptingDispatch: Boolean(process.env.REPLAYER_SERVICE_TOKEN),
   });
 });
@@ -98,7 +119,7 @@ function start() {
   }
 
   server = app.listen(PORT, () => {
-    console.log(`✓ FlowTrace replayer listening on port ${PORT}`);
+    logger.info('FlowTrace replayer listening', getMaskedConfigSummary(runtimeConfig));
   });
 }
 

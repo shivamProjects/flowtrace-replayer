@@ -6,34 +6,41 @@
 
 const { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
 const { Upload } = require('@aws-sdk/lib-storage');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const EnvEncryption = require('./envEncryption');
 
 class S3Helper {
   constructor() {
-    // Get and decrypt AWS credentials from environment
-    this.region = EnvEncryption.getEnv('AWS_REGION') || 'us-east-1';
-    this.accessKeyId = EnvEncryption.getEnv('AWS_ACCESS_KEY_ID');
-    this.secretAccessKey = EnvEncryption.getEnv('AWS_SECRET_ACCESS_KEY');
-    this.bucketName = EnvEncryption.getEnv('AWS_S3_BUCKET_NAME');
+    this.endpoint = EnvEncryption.getEnv('AWS_S3_ENDPOINT') || EnvEncryption.getEnv('S3_ENDPOINT') || EnvEncryption.getEnv('R2_ENDPOINT') || null;
+    this.region = EnvEncryption.getEnv('AWS_REGION') || (this.endpoint ? 'auto' : 'us-east-1');
+    this.accessKeyId = EnvEncryption.getEnv('AWS_ACCESS_KEY_ID') || EnvEncryption.getEnv('R2_ACCESS_KEY_ID');
+    this.secretAccessKey = EnvEncryption.getEnv('AWS_SECRET_ACCESS_KEY') || EnvEncryption.getEnv('R2_SECRET_ACCESS_KEY');
+    this.bucketName = EnvEncryption.getEnv('AWS_S3_BUCKET_NAME') || EnvEncryption.getEnv('R2_BUCKET_NAME');
     this.s3Folder = EnvEncryption.getEnv('AWS_S3_FOLDER') || 'reports';
 
     // Validate required credentials
     if (!this.accessKeyId || !this.secretAccessKey || !this.bucketName) {
-      throw new Error('Missing AWS S3 configuration. Please check your .env file and encrypt credentials.');
+      throw new Error('Missing S3/R2 configuration. Set AWS_*/R2_* credentials and bucket name.');
     }
 
-    // Initialize S3 client
-    this.s3Client = new S3Client({
+    const clientConfig = {
       region: this.region,
       credentials: {
         accessKeyId: this.accessKeyId,
         secretAccessKey: this.secretAccessKey,
       },
-    });
+    };
+    if (this.endpoint) {
+      clientConfig.endpoint = this.endpoint;
+      clientConfig.forcePathStyle = true;
+    }
 
-    console.log(`[S3Helper] Initialized - Bucket: ${this.bucketName}, Region: ${this.region}`);
+    // Initialize S3/R2 client
+    this.s3Client = new S3Client(clientConfig);
+
+    console.log(`[S3Helper] Initialized - Bucket: ${this.bucketName}, Region: ${this.region}${this.endpoint ? `, Endpoint: ${this.endpoint}` : ''}`);
   }
 
   /**
@@ -70,6 +77,17 @@ class S3Helper {
       const contentType = options.contentType || this.getContentType(filePath);
       const uploadedAt = new Date().toISOString();
 
+      // Compute local SHA-256 before conditional upload if requested
+      const localSha256 = options.ifNoneMatch
+        ? await new Promise((resolve, reject) => {
+            const hash = crypto.createHash('sha256');
+            const rs = fs.createReadStream(filePath);
+            rs.on('data', (chunk) => hash.update(chunk));
+            rs.on('end', () => resolve(hash.digest('hex')));
+            rs.on('error', reject);
+          })
+        : null;
+
       // Upload to S3 using Upload class for better handling of large files
       const upload = new Upload({
         client: this.s3Client,
@@ -78,6 +96,7 @@ class S3Helper {
           Key: s3Key,
           Body: fileStream,
           ContentType: contentType,
+          ...(options.ifNoneMatch ? { IfNoneMatch: '*' } : {}),
           ...options.s3Params,
         },
       });
@@ -91,9 +110,31 @@ class S3Helper {
       });
 
       // Execute upload
-      const result = await upload.done();
+      let result;
+      let idempotentHit = false;
+      try {
+        result = await upload.done();
+      } catch (upErr) {
+        const isPreconditionFailed =
+          upErr?.$metadata?.httpStatusCode === 412 ||
+          upErr?.name === 'PreconditionFailed' ||
+          upErr?.Code === 'PreconditionFailed';
+        if (options.ifNoneMatch && isPreconditionFailed) {
+          const verify = await this.verifyObjectChecksum(s3Key, localSha256);
+          if (verify && verify.ok) {
+            result = { ETag: null, Location: null };
+            idempotentHit = true;
+          } else {
+            throw new Error(`Storage Conflict: Remote object "${s3Key}" already exists with a different SHA-256 checksum.`);
+          }
+        } else {
+          throw upErr;
+        }
+      }
 
-      const s3Url = `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
+      const s3Url = this.endpoint
+        ? `${this.endpoint.replace(/\/+$/, '')}/${this.bucketName}/${s3Key}`
+        : `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
 
       console.log(`[S3Helper] Upload successful: ${s3Url}`);
 
@@ -116,6 +157,35 @@ class S3Helper {
       console.error('[S3Helper] Upload failed:', error.message);
       throw new Error(`S3 upload failed: ${error.message}`);
     }
+  }
+
+  /**
+   * Read back a remote S3/R2 object stream and verify its SHA-256 checksum.
+   * @param {string} s3Key - Exact S3/R2 object key
+   * @param {string} [expectedSha256] - Expected hex SHA-256 checksum
+   * @returns {Promise<{ ok: boolean, remoteSha256: string, bytes: number }>}
+   */
+  async verifyObjectChecksum(s3Key, expectedSha256) {
+    const command = new GetObjectCommand({
+      Bucket: this.bucketName,
+      Key: s3Key,
+    });
+    const response = await this.s3Client.send(command);
+    if (!response || !response.Body) {
+      return { ok: false, remoteSha256: '', bytes: 0 };
+    }
+    const hash = crypto.createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of response.Body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      hash.update(buf);
+    }
+    const remoteSha256 = hash.digest('hex');
+    const ok = expectedSha256
+      ? remoteSha256 === String(expectedSha256).trim().toLowerCase()
+      : true;
+    return { ok, remoteSha256, bytes };
   }
 
   /**
@@ -144,7 +214,9 @@ class S3Helper {
 
       const result = await this.s3Client.send(command);
 
-      const s3Url = `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
+      const s3Url = this.endpoint
+        ? `${this.endpoint.replace(/\/+$/, '')}/${this.bucketName}/${s3Key}`
+        : `https://${this.bucketName}.s3.${this.region}.amazonaws.com/${s3Key}`;
 
       console.log(`[S3Helper] Upload successful: ${s3Url}`);
 
