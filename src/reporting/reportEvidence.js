@@ -24,7 +24,7 @@ const EVIDENCE_STATES = {
 function resolveContainedScreenshotPath(screenshotDir, screenshotFile) {
   if (!screenshotDir || !screenshotFile) return { ok: false, reason: 'missing_path' };
   const raw = String(screenshotFile);
-  if (path.isAbsolute(raw) || raw.includes('\0')) {
+  if (path.isAbsolute(raw) || path.win32.isAbsolute(raw) || raw.includes('\0')) {
     return { ok: false, reason: 'unsafe_path' };
   }
   const rootReal = fs.existsSync(screenshotDir) ? fs.realpathSync(screenshotDir) : path.resolve(screenshotDir);
