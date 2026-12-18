@@ -9,6 +9,7 @@
  */
 
 import { expect, type Page } from '@playwright/test';
+import { validateExecutionUrl } from './ssrfGuard';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { AppPatch, LogFn, NormalizedAction } from './types';
@@ -209,44 +210,21 @@ async function withStaleRetry<T>(
 // browser that runs on the replay host, inside the customer's network. Two of
 // them reach outside the page and are checked here.
 
-/** Hosts that must never be reachable from a replayed navigation. */
-const BLOCKED_HOST_RE =
-  /^(?:localhost|127\.|0\.0\.0\.0|\[?::1\]?|169\.254\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|.*\.internal$|.*\.local$|metadata\.google\.internal$)/i;
-
 /**
- * Refuse a navigation that is not to a real external web page.
+ * Refuse a navigation that is not to a real external/enterprise web page.
  *
- * `page.goto` accepted whatever the recording said. `file:///opt/app/.env`
- * renders the file as text, and the engine screenshots every step full-page
- * into a PDF that is uploaded to S3 and downloadable — so a recording could
- * exfiltrate this service's own secrets as an image. `http://169.254.169.254/`
- * does the same for cloud instance credentials, from inside the VPC.
- *
- * Allowing only http/https and refusing loopback, link-local and RFC1918 hosts
- * removes both. Set REPLAY_ALLOW_PRIVATE_HOSTS=true for an on-premise instance
- * whose ERP genuinely lives on a private address.
+ * Delegates to the canonical SSRF execution-boundary policy (`ssrfGuard.ts`):
+ * - Only http:// and https:// (no file://, data:, javascript:, embedded creds).
+ * - Always blocks cloud metadata / link-local / unspecified addresses (even if
+ *   REPLAY_ALLOW_PRIVATE_HOSTS or FLOWTRACE_ALLOW_LOOPBACK_TARGETS is set).
+ * - Blocks loopback in production unless FLOWTRACE_ALLOW_LOOPBACK_TARGETS=true.
+ * - Preserves private RFC1918 enterprise Oracle Fusion targets by default.
  */
 export function assertNavigable(rawUrl: string): void {
-  let u: URL;
   try {
-    u = new URL(String(rawUrl));
-  } catch {
-    throw new Error(`navigate has an unparseable URL: ${String(rawUrl).slice(0, 120)}`);
-  }
-
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-    throw new Error(
-      `navigate refused: "${u.protocol}" is not a web scheme. Only http and https are replayable — ` +
-      `a file:// or data: target would render local content into the report screenshots.`,
-    );
-  }
-
-  if (process.env.REPLAY_ALLOW_PRIVATE_HOSTS === 'true') return;
-  if (BLOCKED_HOST_RE.test(u.hostname)) {
-    throw new Error(
-      `navigate refused: "${u.hostname}" is a loopback, link-local or private address. ` +
-      `Set REPLAY_ALLOW_PRIVATE_HOSTS=true if this instance really is on an internal network.`,
-    );
+    validateExecutionUrl(rawUrl);
+  } catch (err: any) {
+    throw new Error(`navigate refused: ${err?.message || String(err)}`);
   }
 }
 

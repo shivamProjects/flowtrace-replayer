@@ -6,28 +6,38 @@
  * and telemetry callbacks.
  */
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const SpecRunner = require('../run/specRunner');
+const ReportGenerator = require('../reporting/reportGenerator');
+const S3Helper = require('../utils/s3Helper');
+const logger = require('../services/logger');
+const { loadRuntimeConfig, getMaskedConfigSummary } = require('../config/runtimeConfig');
 const { CallbackClient } = require('../platform/callbackClient');
 const { CallbackJournal } = require('../platform/callbackJournal');
+const {
+  publishReportArtifacts,
+  flushPublicationSpool,
+  pruneExpiredDevArtifacts,
+  writeAttemptMarker,
+  getDefaultSpoolDir,
+  getDefaultWorkerReportsDir,
+  getTotalRecoveryBytes,
+} = require('../reporting/reportEvidence');
 
-const CONTROL_PLANE_URL = (
-  process.env.FLOWTRACE_CONTROL_PLANE_URL ||
-  process.env.FLOWTRACE_API_URL ||
-  'http://localhost:3200'
-).replace(/\/+$/, '');
+const WORKER_REPORTS_BASE_DIR = getDefaultWorkerReportsDir();
 
-const WORKER_NODE_ID =
-  process.env.FLOWTRACE_WORKER_NODE_ID ||
-  process.env.WORKER_NODE_ID ||
-  `worker-${process.pid}-${require('os').hostname()}`;
-
-const WORKER_API_KEY = process.env.FLOWTRACE_WORKER_API_KEY || process.env.FLOWTRACE_API_KEY || null;
-
-const POLL_INTERVAL_ACTIVE_MS = Number(process.env.POLL_INTERVAL_ACTIVE_MS || 1000);
-const POLL_INTERVAL_IDLE_MS = Number(process.env.POLL_INTERVAL_IDLE_MS || 5000);
+const config = loadRuntimeConfig();
+const CONTROL_PLANE_URL = config.controlPlaneUrl;
+const WORKER_NODE_ID = config.workerNodeId;
+const WORKER_API_KEY = config.workerApiKey;
+const POLL_INTERVAL_ACTIVE_MS = config.pollIntervalActiveMs;
+const POLL_INTERVAL_IDLE_MS = config.pollIntervalIdleMs;
 
 let running = false;
 let shouldStop = false;
+let activeRunPromise = null;
 
 async function claimWork() {
   const url = `${CONTROL_PLANE_URL}/api/v1/internal/work/claim`;
@@ -82,6 +92,7 @@ async function executeRun(claimData) {
   // Authoritative dynamic lease tracking from database with independent deadline timer
   const LEASE_SAFETY_BUFFER_MS = 15_000;
   let safetyDeadlineTimer = null;
+  let leaseFenced = false;
 
   function rescheduleSafetyDeadline(leaseExpiresAtIso) {
     if (safetyDeadlineTimer) {
@@ -91,7 +102,8 @@ async function executeRun(claimData) {
     const targetMs = new Date(leaseExpiresAtIso).getTime() - LEASE_SAFETY_BUFFER_MS;
     const delayMs = Math.max(0, targetMs - Date.now());
     safetyDeadlineTimer = setTimeout(async () => {
-      console.warn(`[${runId}] Independent lease safety deadline reached without renewed lease. Aborting runner locally to eliminate split-brain...`);
+      leaseFenced = true;
+      console.warn(`[${runId}] Independent lease safety deadline reached without renewed lease. Fenced & aborting runner locally to eliminate split-brain...`);
       try {
         await runner.close();
       } catch {}
@@ -135,6 +147,104 @@ async function executeRun(claimData) {
   runSequentialHeartbeats();
 
   const startTime = Date.now();
+  fs.mkdirSync(WORKER_REPORTS_BASE_DIR, { recursive: true });
+  const reportRootDir = fs.mkdtempSync(path.join(WORKER_REPORTS_BASE_DIR, 'ft-worker-report-'));
+  writeAttemptMarker(reportRootDir, {
+    runId,
+    attemptId: run.attemptCount || 1,
+    orgId: run.organizationId || run.orgId || '',
+  });
+  const screenshotDir = path.join(reportRootDir, String(runId));
+
+  const isAttemptFenced = () => Boolean(leaseFenced || callbackClient.fenced);
+  const orgId = run.organizationId || run.orgId || 'default';
+
+  async function generateAndPublishTerminalReports(terminalResult) {
+    if (isAttemptFenced()) {
+      logger.warn('Skipping report publication because attempt is fenced/superseded', { runId });
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
+      return { fenced: true, cleanedUp: false };
+    }
+
+    const {
+      status,
+      executionRequest = {},
+      plannedSteps = [],
+      results = [],
+      outputs = undefined,
+      healCount = 0,
+      errorMessage = undefined,
+      durationMs,
+      endTimeIso,
+    } = terminalResult;
+
+    const scriptCode = executionRequest.scriptCode || run.recordingId || 'FLOWTRACE';
+    const gen = new ReportGenerator(runId, runId, scriptCode, reportRootDir);
+    await gen.createReportDirectory();
+    const reportOut = await gen.generateExecutionReports({
+      executionId: runId,
+      runId,
+      scriptId: run.recordingId || runId,
+      scriptCode,
+      scriptName: executionRequest.scriptName || executionRequest.name || 'FlowTrace Run',
+      status,
+      startTime: new Date(startTime).toISOString(),
+      endTime: endTimeIso,
+      duration: durationMs,
+      attempt: run.attemptCount || 1,
+      recordingVersion: executionRequest.recordingVersion || run.recordingVersion || undefined,
+      environmentName: executionRequest.environmentName || undefined,
+      environmentUrl: run.baseUrl || undefined,
+      triggerType: executionRequest.triggerType || run.triggerType || undefined,
+      triggeredBy: executionRequest.triggeredBy || run.triggeredBy || undefined,
+      workerNodeId: WORKER_NODE_ID,
+      parameters: executionRequest.parameters || undefined,
+      outputs,
+      healCount,
+      errorMessage,
+      plannedSteps,
+      results,
+    });
+
+    const pdfPath = reportOut?.pdf?.pdfPath || reportOut?.pdfPath;
+    const jsonPath = reportOut?.json?.jsonPath || reportOut?.jsonPath;
+
+    if (pdfPath && fs.existsSync(pdfPath) && jsonPath && fs.existsSync(jsonPath)) {
+      const outcome = await publishReportArtifacts({
+        pdfPath,
+        jsonPath,
+        runId,
+        attemptId: run.attemptCount || 1,
+        orgId,
+        executionToken,
+        workerApiKey: WORKER_API_KEY,
+        controlPlaneUrl: CONTROL_PLANE_URL,
+        uploadTarget: config.pdfUploadTarget,
+        artifactPolicy: config.artifactPolicy,
+        cleanupDir: reportRootDir,
+        allowedCleanupRoots: [WORKER_REPORTS_BASE_DIR],
+        spoolDir: getDefaultSpoolDir(),
+        requireBothReports: true,
+        isFenced: isAttemptFenced(),
+        checkFenced: isAttemptFenced,
+      });
+      logger.info('Report publication lifecycle completed', {
+        runId,
+        status,
+        retentionMode: outcome.retentionMode,
+        cleanedUp: outcome.cleanedUp,
+        spooled: outcome.spooled,
+        spoolQuotaExceeded: outcome.spoolQuotaExceeded || false,
+      });
+      return outcome;
+    }
+    return { cleanedUp: false };
+  }
+
+  let capturedExecutionRequest = null;
+  let capturedSteps = [];
 
   try {
     if (!run.executionRequest) {
@@ -142,7 +252,9 @@ async function executeRun(claimData) {
     }
 
     const executionRequest = run.executionRequest;
+    capturedExecutionRequest = executionRequest;
     const steps = executionRequest.steps || [];
+    capturedSteps = steps;
     console.log(`[${runId}] Executing ${steps.length} steps via SpecRunner against ${run.baseUrl || 'configured target'}...`);
 
     // Wire live events to callbacks with fencing rejection abortion
@@ -172,6 +284,7 @@ async function executeRun(claimData) {
 
     const replayResult = await runner.replay(steps, {
       headless: true,
+      screenshotDir,
       aiRecovery: process.env.AI_RECOVERY_ENABLED !== 'false',
       knownErrorTypes: executionRequest.knownErrorTypes,
       parameters: executionRequest.parameters,
@@ -179,10 +292,37 @@ async function executeRun(claimData) {
 
     await runner.close();
 
-    const totalDuration = Date.now() - startTime;
+    const finishedAtMs = Date.now();
+    const totalDuration = finishedAtMs - startTime;
+    const endTimeIso = new Date(finishedAtMs).toISOString();
 
-    if (replayResult.cancelled || callbackClient.cancelled || callbackClient.lastStatus === 409) {
-      console.log(`[${runId}] Run was cancelled or fenced mid-flight. Halting callback finalization.`);
+    if (isAttemptFenced()) {
+      console.log(`[${runId}] Attempt was fenced/superseded mid-flight. Halting callback finalization and skipping publication.`);
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    if (replayResult.cancelled || callbackClient.cancelled) {
+      console.log(`[${runId}] Run was cancelled mid-flight. Generating partial-execution CANCELLED reports.`);
+      try {
+        await generateAndPublishTerminalReports({
+          status: 'CANCELLED',
+          executionRequest,
+          plannedSteps: steps,
+          results: replayResult.results || [],
+          outputs: replayResult.outputs || undefined,
+          healCount: replayResult.healCount || 0,
+          durationMs: totalDuration,
+          endTimeIso,
+        });
+      } catch (cancelReportErr) {
+        logger.warn('Cancelled-run report generation failed; preserving execution directory', {
+          runId,
+          error: cancelReportErr.message,
+        });
+      }
       return;
     }
 
@@ -190,25 +330,75 @@ async function executeRun(claimData) {
       await callbackClient.postOutputs(replayResult.outputs);
     }
 
+    const terminalResult = {
+      status: replayResult.success ? 'PASSED' : 'FAILED',
+      executionRequest,
+      plannedSteps: steps,
+      results: replayResult.results || [],
+      outputs: replayResult.outputs || undefined,
+      healCount: replayResult.healCount || 0,
+      errorMessage: replayResult.error || undefined,
+      durationMs: totalDuration,
+      endTimeIso,
+    };
+
+    try {
+      await generateAndPublishTerminalReports(terminalResult);
+    } catch (pdfErr) {
+      logger.warn('Report generation/publication failed; keeping execution outcome independent', {
+        runId,
+        error: pdfErr.message,
+      });
+    }
+
     await callbackClient.postComplete(
       {
         runId,
-        status: replayResult.success ? 'PASSED' : 'FAILED',
-        durationMs: totalDuration,
-        healed: (replayResult.healCount || 0) > 0,
-        healCount: replayResult.healCount || 0,
-        errorMessage: replayResult.error || undefined,
+        status: terminalResult.status,
+        durationMs: terminalResult.durationMs,
+        healed: terminalResult.healCount > 0,
+        healCount: terminalResult.healCount,
+        errorMessage: terminalResult.errorMessage,
       },
       { attemptCount: run.attemptCount || 1 }
     );
 
-    console.log(`[${runId}] Completed (success: ${replayResult.success}) in ${totalDuration}ms`);
+    console.log(`[${runId}] Completed (status: ${terminalResult.status}) in ${terminalResult.durationMs}ms`);
   } catch (err) {
     console.error(`[${runId}] Execution failed: ${err.message}`);
+    if (isAttemptFenced()) {
+      console.warn(`[${runId}] Attempt was fenced; skipping postError/postComplete and terminal publication.`);
+      if (config.artifactPolicy.cleanupAfterPublication && fs.existsSync(reportRootDir)) {
+        fs.rmSync(reportRootDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    const finishedAtMs = Date.now();
+    const terminalResult = {
+      status: 'ERRORED',
+      executionRequest: capturedExecutionRequest || {},
+      plannedSteps: capturedSteps,
+      results: [],
+      healCount: 0,
+      errorMessage: err.message,
+      durationMs: finishedAtMs - startTime,
+      endTimeIso: new Date(finishedAtMs).toISOString(),
+    };
+
+    try {
+      await generateAndPublishTerminalReports(terminalResult);
+    } catch (errReportErr) {
+      logger.warn('Diagnostic report generation failed after execution crash; keeping execution outcome independent', {
+        runId,
+        error: errReportErr.message,
+      });
+    }
+
     await callbackClient.postError(
       {
         runId,
-        error: err.message,
+        error: terminalResult.errorMessage,
         errorType: 'RUNNER_CRASH',
       },
       { attemptCount: run.attemptCount || 1 }
@@ -217,9 +407,9 @@ async function executeRun(claimData) {
     await callbackClient.postComplete(
       {
         runId,
-        status: 'FAILED',
-        durationMs: Date.now() - startTime,
-        errorMessage: err.message,
+        status: terminalResult.status,
+        durationMs: terminalResult.durationMs,
+        errorMessage: terminalResult.errorMessage,
       },
       { attemptCount: run.attemptCount || 1 }
     );
@@ -229,6 +419,9 @@ async function executeRun(claimData) {
       clearTimeout(safetyDeadlineTimer);
       safetyDeadlineTimer = null;
     }
+    // Never unconditionally delete reportRootDir in finally:
+    // - Production cleans up inside publishReportArtifacts ONLY after verified publication.
+    // - Development retains local PDF, JSON, screenshots & debug artifacts.
   }
 }
 
@@ -244,20 +437,41 @@ async function verifyWorkerCredentials() {
 async function startWorkerLoop() {
   if (running) return;
   running = true;
-  console.log(`[worker] FlowTrace Autonomous Worker started. Node ID: ${WORKER_NODE_ID}`);
-  console.log(`[worker] Connecting to Control Plane: ${CONTROL_PLANE_URL}`);
+  logger.info('FlowTrace Autonomous Worker started', getMaskedConfigSummary(config));
   await verifyWorkerCredentials();
+  if (!config.artifactPolicy.cleanupAfterPublication) {
+    pruneExpiredDevArtifacts(
+      WORKER_REPORTS_BASE_DIR,
+      config.artifactPolicy.maxDevArtifactAgeHours,
+      { spoolDir: getDefaultSpoolDir() },
+    );
+  }
 
   while (!shouldStop) {
     let claimed = false;
     try {
-      // Flush any pending durable journaled outbox entries
-      await CallbackJournal.flushAll((msg) => console.log(`[worker] ${msg}`));
+      // Flush any pending durable journaled outbox entries and report publication spool
+      await CallbackJournal.flushAll((msg) => logger.info(msg));
+      await flushPublicationSpool({
+        artifactPolicy: config.artifactPolicy,
+        workerApiKey: WORKER_API_KEY,
+        allowedCleanupRoots: [WORKER_REPORTS_BASE_DIR],
+      });
 
-      const claimResult = await claimWork();
-      if (claimResult && claimResult.claimed && claimResult.run) {
-        claimed = true;
-        await executeRun(claimResult);
+      const spoolBytes = getTotalRecoveryBytes(getDefaultSpoolDir(), WORKER_REPORTS_BASE_DIR);
+      if (spoolBytes >= config.artifactPolicy.maxSpoolBytes) {
+        logger.warn('Publication spool quota reached; applying backpressure before claiming new work', {
+          spoolBytes,
+          maxSpoolBytes: config.artifactPolicy.maxSpoolBytes,
+        });
+      } else {
+        const claimResult = await claimWork();
+        if (claimResult && claimResult.claimed && claimResult.run) {
+          claimed = true;
+          activeRunPromise = executeRun(claimResult);
+          await activeRunPromise;
+          activeRunPromise = null;
+        }
       }
     } catch (err) {
       console.error(`[worker] Polling cycle error: ${err.message}`);
@@ -275,20 +489,28 @@ function stopWorker() {
   shouldStop = true;
 }
 
+async function gracefulShutdown(signal) {
+  if (shouldStop) return;
+  shouldStop = true;
+  logger.info('Worker shutting down — draining active run', { signal });
+  if (activeRunPromise) {
+    await Promise.race([
+      activeRunPromise.catch(() => {}),
+      new Promise((r) => setTimeout(r, 30_000)),
+    ]);
+  }
+  await CallbackJournal.flushAll((msg) => logger.info(msg)).catch(() => {});
+  process.exit(0);
+}
+
 if (require.main === module) {
   startWorkerLoop().catch((err) => {
-    console.error(`[worker] Fatal error: ${err.message}`);
+    logger.error('Worker fatal error', { error: err.message });
     process.exit(1);
   });
 
-  process.on('SIGINT', () => {
-    console.log('\n[worker] Interrupted. Stopping...');
-    stopWorker();
-  });
-  process.on('SIGTERM', () => {
-    console.log('\n[worker] Terminating. Stopping...');
-    stopWorker();
-  });
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 module.exports = { startWorkerLoop, stopWorker, claimWork, executeRun, verifyWorkerCredentials };

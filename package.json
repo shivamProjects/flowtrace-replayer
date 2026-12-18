@@ -7,13 +7,15 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "checks": "node checks/branding.mjs && node checks/ai-fix.mjs && node checks/service.mjs && node checks/run.mjs",
+    "checks": "node checks/branding.mjs && node checks/ai-fix.mjs && node checks/service.mjs && node checks/run.mjs && node checks/timeouts.mjs && node checks/ssrfGuard.mjs && node checks/productionConfig.mjs && node checks/reportV2.mjs",
     "checks:aifix": "node checks/ai-fix.mjs",
     "checks:errors": "node checks/errors.mjs",
     "checks:engine": "node checks/run.mjs",
+    "checks:ssrf": "node checks/ssrfGuard.mjs",
+    "checks:timeouts": "node checks/timeouts.mjs",
     "replay": "playwright test",
     "replay:headed": "PLAYWRIGHT_HEADLESS=false playwright test",
-    "test": "node checks/branding.mjs && node checks/ai-fix.mjs && node checks/service.mjs && node checks/run.mjs",
+    "test": "node checks/branding.mjs && node checks/ai-fix.mjs && node checks/service.mjs && node checks/run.mjs && node checks/timeouts.mjs && node checks/ssrfGuard.mjs && node checks/productionConfig.mjs && node checks/reportV2.mjs",
     "typecheck": "tsc --noEmit",
     "checks:service": "node checks/service.mjs",
     "test:fixtures": "playwright test --config=checks/fixtures.config.ts"
@@ -40,16 +42,15 @@
     "@anthropic-ai/sdk": "^0.115.0",
     "@aws-sdk/client-s3": "^3.1024.0",
     "@aws-sdk/lib-storage": "^3.1024.0",
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.21.2",
     "openai": "^7.4.0",
     "pdfkit": "^0.18.0",
-    "sharp": "^0.34.5",
-    "xlsx": "^0.18.5",
-    "zod": "^4.4.3"
+    "sharp": "^0.35.6",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@playwright/test": "^1.62.0",
