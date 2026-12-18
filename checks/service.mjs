@@ -651,6 +651,24 @@ try {
       JSON.stringify(activeCancel)
     );
 
+    const activeCancel2Res = await fetch(`${configured.base}/api/v1/replay/${activeRunId}/cancel`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const activeCancel2 = await activeCancel2Res.json();
+    assert(
+      activeCancel2Res.status === 200 &&
+        activeCancel2.success === true &&
+        activeCancel2.accepted === true &&
+        (activeCancel2.authoritativeStatus === 'CANCELLING' ||
+          activeCancel2.authoritativeStatus === 'CANCELLED') &&
+        activeCancel2.terminationConfirmed === (activeCancel2.authoritativeStatus === 'CANCELLED') &&
+        activeCancel2.cancelled === activeCancel2.terminationConfirmed &&
+        typeof activeCancel2.message === 'string',
+      'cancel/repeated-in-flight-cancel-is-idempotent',
+      JSON.stringify(activeCancel2)
+    );
+
     const replayRes = await replayPromise;
     await replayRes.text();
 
@@ -671,6 +689,118 @@ try {
       'cancel/post-cancel-returns-authoritative-cancelled-confirmed',
       JSON.stringify(afterCancel)
     );
+
+    const afterCancelRepeatRes = await fetch(`${configured.base}/api/v1/replay/${activeRunId}/cancel`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const afterCancelRepeat = await afterCancelRepeatRes.json();
+    assert(
+      afterCancelRepeatRes.status === 200 &&
+        afterCancelRepeat.success === true &&
+        afterCancelRepeat.accepted === true &&
+        afterCancelRepeat.activeRunnerFound === false &&
+        afterCancelRepeat.terminationConfirmed === true &&
+        afterCancelRepeat.authoritativeStatus === 'CANCELLED' &&
+        afterCancelRepeat.cancelled === true &&
+        typeof afterCancelRepeat.message === 'string',
+      'cancel/repeated-post-exit-cancel-remains-cancelled',
+      JSON.stringify(afterCancelRepeat)
+    );
+
+    // R04: Cancellation arriving during process exit / late completion race.
+    const lateCancelId = 'cancel-late-completion-1';
+    const lateRes = await fetch(`${configured.base}/api/v1/replay`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        jobExecutionId: lateCancelId,
+        patchId: 'generic',
+        schemaVersion: 1,
+        captureScreenshots: false,
+        steps: [
+          { action: 'navigate', type: 'navigate', url: `${fixtures.origin}/outputs.html` },
+          { action: 'wait', type: 'wait', durationMs: 600 },
+        ],
+      }),
+    });
+    const lateReader = lateRes.body.getReader();
+    const lateDecoder = new TextDecoder();
+    let lateBuf = '';
+    let lateCancelOutcome = null;
+    for (;;) {
+      const { done, value } = await lateReader.read();
+      if (done) break;
+      lateBuf += lateDecoder.decode(value, { stream: true });
+      if (!lateCancelOutcome && lateBuf.includes('"type":"step-end"')) {
+        const cRes = await fetch(`${configured.base}/api/v1/replay/${lateCancelId}/cancel`, {
+          method: 'POST',
+          headers: auth,
+        });
+        lateCancelOutcome = await cRes.json();
+      }
+    }
+    if (!lateCancelOutcome) {
+      const cRes = await fetch(`${configured.base}/api/v1/replay/${lateCancelId}/cancel`, {
+        method: 'POST',
+        headers: auth,
+      });
+      lateCancelOutcome = await cRes.json();
+    }
+    const lateLines = lateBuf
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => JSON.parse(l));
+    const lateEnvelope = lateLines.find((l) => l.type === 'result') || null;
+    const lateFinalRes = await fetch(`${configured.base}/api/v1/replay/${lateCancelId}/cancel`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const lateFinal = await lateFinalRes.json();
+    assert(
+      lateFinalRes.status === 200 &&
+        lateFinal.success === true &&
+        typeof lateCancelOutcome?.accepted === 'boolean' &&
+        (lateCancelOutcome.accepted
+          ? lateFinal.authoritativeStatus === 'CANCELLED' &&
+            lateFinal.terminationConfirmed === true &&
+            lateFinal.cancelled === true &&
+            (!lateEnvelope || (lateEnvelope.cancelled === true && lateEnvelope.success === false))
+          : lateFinal.authoritativeStatus === 'COMPLETED' &&
+            lateFinal.terminationConfirmed === false &&
+            lateFinal.cancelled === false),
+      'cancel/during-exit-and-late-completion-stay-consistent',
+      JSON.stringify({ lateCancelOutcome, lateEnvelope, lateFinal })
+    );
+
+    // R04: Fresh server instance (simulating replayer restart / state loss)
+    // must report honest NOT_RUNNING rather than fabricating CANCELLED.
+    let restarted = null;
+    try {
+      restarted = await startServer(
+        { REPLAYER_SERVICE_TOKEN: 'a'.repeat(64) },
+        4734
+      );
+      const restartCancelRes = await fetch(`${restarted.base}/api/v1/replay/${activeRunId}/cancel`, {
+        method: 'POST',
+        headers: auth,
+      });
+      const restartCancel = await restartCancelRes.json();
+      assert(
+        restartCancelRes.status === 200 &&
+          restartCancel.success === true &&
+          restartCancel.accepted === false &&
+          restartCancel.activeRunnerFound === false &&
+          restartCancel.terminationConfirmed === false &&
+          restartCancel.authoritativeStatus === 'NOT_RUNNING' &&
+          restartCancel.cancelled === false &&
+          typeof restartCancel.message === 'string',
+        'cancel/restart-state-loss-reports-not-running-not-cancelled',
+        JSON.stringify(restartCancel)
+      );
+    } finally {
+      await stop(restarted);
+    }
   }
 
   {

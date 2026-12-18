@@ -67,7 +67,16 @@ const HEARTBEAT_MS = Number(process.env.REPLAY_HEARTBEAT_MS || 15_000);
 const activeRunners = new Map();
 /** Active jobExecutionIds that received a cancellation request before finishing */
 const cancelRequestedIds = new Set();
-/** Bounded history of recently finished runs keyed by jobExecutionId -> status */
+/**
+ * Bounded single-instance history of recently finished runs keyed by jobExecutionId -> status.
+ *
+ * R04 limitation: This map is process-local memory only — it does NOT survive replayer
+ * restarts or horizontal scaling across multiple instances. On restart or cross-instance
+ * routing, handleCancel() intentionally returns authoritativeStatus: 'NOT_RUNNING'
+ * (accepted: false, terminationConfirmed: false) rather than fabricating 'CANCELLED'.
+ * Callers MUST reconcile authoritative terminal state via the Control Plane database
+ * (GET /api/v1/runs/{id}) or durable execution callbacks when NOT_RUNNING/UNKNOWN is returned.
+ */
 const MAX_RECENT_RUN_STATUSES = 500;
 const recentRunStatuses = new Map();
 
@@ -479,9 +488,8 @@ router.post('/replay', requireServiceToken, async function (req, res) {
       return;
     }
 
-    terminalStatus = (result.cancelled || cancelRequestedIds.has(jobExecutionId) || runner.stopped)
-      ? 'CANCELLED'
-      : 'COMPLETED';
+    const lateCancelled = Boolean(result.cancelled) || cancelRequestedIds.has(jobExecutionId) || Boolean(runner.stopped);
+    terminalStatus = lateCancelled ? 'CANCELLED' : 'COMPLETED';
 
     // Captured values, sent once now that the run has a verdict — and AWAITED,
     // so the platform can never read the envelope (its "done" signal today)
@@ -498,13 +506,13 @@ router.post('/replay', requireServiceToken, async function (req, res) {
         ` -> outputs callback ${callbacks.enabled ? (posted ? 'ok' : 'FAILED') : 'off'}`
     );
 
-    // The engine's own verdict, passed through unchanged. Softening a failure
-    // here would show a green job for a red run.
+    // The engine's own verdict, passed through unchanged unless a cancellation
+    // arrived before the envelope was emitted (late-completion race protection).
     writeLine(res, {
       type: 'result',
-      success: Boolean(result.success),
-      cancelled: Boolean(result.cancelled),
-      error: result.error ?? null,
+      success: Boolean(result.success) && !lateCancelled,
+      cancelled: lateCancelled,
+      error: lateCancelled ? (result.error || 'Execution cancelled before completion') : (result.error ?? null),
       outputs: result.outputs || {},
       heals: result.heals || [],
       results: result.results || [],
