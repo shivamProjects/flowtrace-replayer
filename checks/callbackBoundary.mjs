@@ -273,6 +273,7 @@ export function runBoundaryChecks() {
       {
         runId: RUN_ID,
         jobExecutionId: JOB_ID,
+        workerNodeId: 'boundary-worker',
         callbackUrl: TARGETS.app.base,
         callbackToken: 't',
       },
@@ -325,6 +326,58 @@ export function runBoundaryChecks() {
       `built ${crossed.url} — id segment is "${idSegment}", the job execution ` +
         `id. The app base REQUIRES a runId segment; base and id vary ` +
         `independently and a crossed pair 404s on every callback, reporting nothing.`
+    );
+  }
+
+  /* ── TRACE-CAN-02: Separated heartbeat payload builders ─────────────────── */
+  {
+    const appNoWorker = new CallbackClient({
+      jobExecutionId: JOB_ID,
+      runId: RUN_ID,
+      callbackUrl: TARGETS.app.base,
+      callbackToken: 't',
+    });
+    const missing = appNoWorker.buildHeartbeatPayload({});
+    assert(
+      missing.ok === false && /workerNodeId/.test(missing.error || ''),
+      'boundary/heartbeat/app-refuses-missing-workerNodeId',
+      JSON.stringify(missing)
+    );
+
+    const appWithWorker = new CallbackClient({
+      jobExecutionId: JOB_ID,
+      runId: RUN_ID,
+      workerNodeId: 'worker-nitro-1',
+      callbackUrl: TARGETS.app.base,
+      callbackToken: 't',
+    });
+    const validApp = appWithWorker.buildHeartbeatPayload({ currentStepIndex: 2 });
+    assert(
+      validApp.ok === true &&
+        validApp.payload.runId === RUN_ID &&
+        validApp.payload.workerNodeId === 'worker-nitro-1' &&
+        validApp.payload.currentStepIndex === 2 &&
+        typeof validApp.payload.timestamp === 'string' &&
+        !('phase' in validApp.payload) &&
+        !('jobExecutionId' in validApp.payload),
+      'boundary/heartbeat/app-payload-matches-control-plane-contract',
+      JSON.stringify(validApp)
+    );
+
+    const platformClient = new CallbackClient({
+      jobExecutionId: JOB_ID,
+      callbackUrl: TARGETS.platform.base,
+      callbackToken: 't',
+    });
+    const validPlat = platformClient.buildHeartbeatPayload({ jobExecutionId: JOB_ID, phase: 'running' });
+    assert(
+      validPlat.ok === true &&
+        validPlat.payload.jobExecutionId === JOB_ID &&
+        validPlat.payload.phase === 'running' &&
+        typeof validPlat.payload.at === 'string' &&
+        !('workerNodeId' in validPlat.payload),
+      'boundary/heartbeat/platform-payload-preserves-legacy-contract',
+      JSON.stringify(validPlat)
     );
   }
 

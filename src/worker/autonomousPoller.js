@@ -83,6 +83,7 @@ async function executeRun(claimData) {
       runId,
       callbackUrl,
       callbackToken: executionToken,
+      workerNodeId: WORKER_NODE_ID,
     },
     (msg) => console.log(`[${runId}] ${msg}`),
   );
@@ -318,10 +319,31 @@ async function executeRun(claimData) {
           endTimeIso,
         });
       } catch (cancelReportErr) {
-        logger.warn('Cancelled-run report generation failed; preserving execution directory', {
+        logger.warn('Cancelled-run report generation failed; preserving execution outcome', {
           runId,
           error: cancelReportErr.message,
         });
+      }
+
+      // TRACE-CAN-01: Finalize terminal CANCELLED status independently of report outcome,
+      // while respecting attempt fencing so a superseded worker cannot finalize a newer attempt.
+      if (!isAttemptFenced()) {
+        const finalized = await callbackClient.postComplete(
+          {
+            runId,
+            status: 'CANCELLED',
+            durationMs: totalDuration,
+            healed: (replayResult.healCount || 0) > 0,
+            healCount: replayResult.healCount || 0,
+            errorMessage: replayResult.error || 'Execution cancelled by operator',
+          },
+          { attemptCount: run.attemptCount || 1 }
+        );
+        console.log(
+          `[${runId}] Cancelled finalization callback ${finalized ? 'succeeded' : 'failed'} (fenced=${isAttemptFenced()})`
+        );
+      } else {
+        console.warn(`[${runId}] Attempt was fenced/superseded before CANCELLED finalization; skipping postComplete.`);
       }
       return;
     }

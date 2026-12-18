@@ -43,15 +43,18 @@ class CallbackClient {
    * @param {string} [dispatch.callbackToken]  bearer token for the above
    * @param {(msg: string) => void} [log]
    */
-  constructor({ jobExecutionId, runId, callbackUrl, callbackToken } = {}, log) {
+  constructor({ jobExecutionId, runId, callbackUrl, callbackToken, workerNodeId } = {}, log) {
     this.jobExecutionId = jobExecutionId ? String(jobExecutionId) : null;
     this.runId = runId ? String(runId) : null;
+    this.workerNodeId = workerNodeId && String(workerNodeId).trim() ? String(workerNodeId).trim() : null;
     // Trailing slashes are the classic way to turn a working URL into a 404.
     this.baseUrl = callbackUrl ? String(callbackUrl).replace(/\/+$/, '') : null;
     this.token = callbackToken || null;
     this.log = log || (() => {});
     this.enabled = Boolean(this.baseUrl);
     this.failures = 0;
+    this.heartbeatHealthy = true;
+    this.lastHeartbeatError = null;
 
     // Discriminate target consumer:
     // App base carries /internal/runs (e.g. https://app.example/api/v1/internal/runs)
@@ -75,7 +78,7 @@ class CallbackClient {
    * POST one JSON body with exponential backoff retry for transient network / 5xx errors.
    * Resolves to true on success, false on failure/cancellation, and sets lastStatus/cancelled.
    */
-  async _post(suffix, body, { maxRetries = 2 } = {}) {
+  async _post(suffix, body, { maxRetries = 2, extraHeaders = null } = {}) {
     if (!this.enabled) return false;
 
     let attempt = 0;
@@ -88,6 +91,7 @@ class CallbackClient {
           headers: {
             'content-type': 'application/json',
             ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
+            ...(extraHeaders || {}),
           },
           body: JSON.stringify(body),
           signal: controller.signal,
@@ -105,12 +109,22 @@ class CallbackClient {
             this.cancelled = true;
             this.log(`[callback] ${suffix} -> HTTP 409 (Run Cancelled)`);
           }
+          if (suffix === 'heartbeat') {
+            this.heartbeatHealthy = false;
+            this.lastHeartbeatError = `HTTP 409 (${errCode || 'RUN_CANCELLED'})`;
+          }
           return false;
         }
 
         if (!res.ok) {
           this.failures++;
-          this.log(`[callback] ${suffix} -> HTTP ${res.status} (attempt ${attempt + 1}/${maxRetries + 1})`);
+          if (suffix === 'heartbeat') {
+            this.heartbeatHealthy = false;
+            this.lastHeartbeatError = `HTTP ${res.status}`;
+            this.log(`[callback] heartbeat UNHEALTHY -> HTTP ${res.status} (attempt ${attempt + 1}/${maxRetries + 1})`);
+          } else {
+            this.log(`[callback] ${suffix} -> HTTP ${res.status} (attempt ${attempt + 1}/${maxRetries + 1})`);
+          }
           if (res.status >= 500 && attempt < maxRetries) {
             const backoffMs = Math.min(1000 * Math.pow(2, attempt), 4000);
             await new Promise((r) => setTimeout(r, backoffMs));
@@ -118,6 +132,11 @@ class CallbackClient {
             continue;
           }
           return false;
+        }
+
+        if (suffix === 'heartbeat') {
+          this.heartbeatHealthy = true;
+          this.lastHeartbeatError = null;
         }
 
         try {
@@ -222,8 +241,10 @@ class CallbackClient {
   /** Terminal completion callback for the app boundary with durable outbox fallback. */
   async postComplete(result, { attemptCount = 1 } = {}) {
     const payload = this.isApp && this.runId ? { runId: this.runId, ...result } : result;
-    const ok = await this._post('complete', payload, { maxRetries: 3 });
-    if (!ok && this.enabled && !this.cancelled && this.lastStatus !== 409) {
+    const isCancelFinalization = String(result?.status || '').toUpperCase() === 'CANCELLED';
+    const extraHeaders = attemptCount ? { 'x-attempt-count': String(attemptCount) } : null;
+    const ok = await this._post('complete', payload, { maxRetries: 3, extraHeaders });
+    if (!ok && this.enabled && !this.fenced && this.lastStatus !== 409 && (!this.cancelled || isCancelFinalization)) {
       const id = this.runId || this.jobExecutionId || 'unknown';
       const { CallbackJournal } = require('./callbackJournal');
       CallbackJournal.save({
@@ -262,14 +283,54 @@ class CallbackClient {
   }
 
   /**
+   * Build a protocol-specific heartbeat payload without fabricating missing worker identity.
+   *
+   * - App (FlowTrace Control Plane): { runId, workerNodeId, currentStepIndex?, timestamp }
+   * - Platform direct replay: { at, ...state } (legacy contract preserved verbatim)
+   */
+  buildHeartbeatPayload(state = {}) {
+    const nowIso = new Date().toISOString();
+    if (this.isApp) {
+      if (!this.runId) {
+        return { ok: false, error: 'FlowTrace Control Plane heartbeat requires runId.' };
+      }
+      const rawWorkerId = state.workerNodeId ?? this.workerNodeId;
+      const workerNodeId = typeof rawWorkerId === 'string' ? rawWorkerId.trim() : '';
+      if (!workerNodeId) {
+        return {
+          ok: false,
+          error: 'FlowTrace Control Plane heartbeat requires explicit workerNodeId (refusing to fabricate one).',
+        };
+      }
+      const payload = {
+        runId: this.runId,
+        workerNodeId,
+        timestamp: nowIso,
+      };
+      if (Number.isInteger(state.currentStepIndex) && state.currentStepIndex >= 0) {
+        payload.currentStepIndex = state.currentStepIndex;
+      }
+      return { ok: true, payload };
+    }
+
+    return { ok: true, payload: { at: nowIso, ...state } };
+  }
+
+  /**
    * Lease renewal (§7): liveness is a lease, not a timeout. Platform expires a
    * run whose lease lapses, in seconds — it does not reconcile on a timer.
    */
-  postHeartbeat(state) {
-    const payload = this.isApp && this.runId
-      ? { runId: this.runId, at: new Date().toISOString(), ...state }
-      : { at: new Date().toISOString(), ...state };
-    return this._post('heartbeat', payload);
+  postHeartbeat(state = {}) {
+    const built = this.buildHeartbeatPayload(state);
+    if (!built.ok) {
+      this.failures++;
+      this.lastStatus = 0;
+      this.heartbeatHealthy = false;
+      this.lastHeartbeatError = built.error;
+      this.log(`[callback] heartbeat UNHEALTHY (invalid payload): ${built.error}`);
+      return Promise.resolve(false);
+    }
+    return this._post('heartbeat', built.payload);
   }
 }
 

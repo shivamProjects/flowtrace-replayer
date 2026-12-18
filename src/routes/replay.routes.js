@@ -295,6 +295,11 @@ router.post('/replay', requireServiceToken, async function (req, res) {
   // Never log `steps` or `parameters`: the platform has already bound real
   // credentials into them. Never log `callbackToken` either — count, patch, and
   // whether a callback exists are the whole of what is safe to say.
+  const assignedWorkerNodeId =
+    typeof req.body?.workerNodeId === 'string' && req.body.workerNodeId.trim()
+      ? req.body.workerNodeId.trim()
+      : (process.env.FLOWTRACE_WORKER_NODE_ID || process.env.WORKER_NODE_ID || '').trim() || null;
+
   console.log(
     `[replay] job ${jobExecutionId}: ${steps.length} step(s)` +
       `${patchId ? ` [patch: ${patchId}]` : ''}` +
@@ -302,7 +307,7 @@ router.post('/replay', requireServiceToken, async function (req, res) {
   );
 
   const callbacks = new CallbackClient(
-    { jobExecutionId, runId, callbackUrl, callbackToken },
+    { jobExecutionId, runId, callbackUrl, callbackToken, workerNodeId: assignedWorkerNodeId },
     (msg) => console.log(`[replay ${jobExecutionId}] ${msg}`)
   );
 
@@ -325,12 +330,21 @@ router.post('/replay', requireServiceToken, async function (req, res) {
 
   // Lease renewal. Fire-and-forget, unref'd so a pending tick can never be the
   // thing holding this process open.
+  const sendHeartbeat = (phase) =>
+    callbacks.isApp
+      ? callbacks.postHeartbeat({ workerNodeId: assignedWorkerNodeId })
+      : callbacks.postHeartbeat({ jobExecutionId, phase });
+
   const heartbeat = setInterval(async () => {
     try {
-      const ok = await callbacks.postHeartbeat({ jobExecutionId, phase: 'running' });
+      const ok = await sendHeartbeat('running');
       if (!ok && (callbacks.cancelled || callbacks.lastStatus === 409)) {
         console.warn(`[replay ${jobExecutionId}] Heartbeat returned 409 (Run Cancelled). Aborting runner immediately...`);
         await runner.close().catch(() => {});
+      } else if (!ok && !callbacks.heartbeatHealthy && callbacks.enabled) {
+        console.error(
+          `[replay ${jobExecutionId}] Heartbeat UNHEALTHY (status=${callbacks.lastStatus}, error=${callbacks.lastHeartbeatError || 'unknown'})`
+        );
       }
     } catch (_) {}
   }, HEARTBEAT_MS);
@@ -549,7 +563,11 @@ router.post('/replay', requireServiceToken, async function (req, res) {
     if (isCurrentOwner) {
       recordRecentRunStatus(jobExecutionId, wasCancelled ? 'CANCELLED' : terminalStatus);
     }
-    await callbacks.postHeartbeat({ jobExecutionId, phase: 'finished' });
+    if (!callbacks.isApp) {
+      await callbacks.postHeartbeat({ jobExecutionId, phase: 'finished' });
+    } else if (assignedWorkerNodeId && !wasCancelled && !callbacks.fenced && !callbacks.cancelled) {
+      await sendHeartbeat('finished');
+    }
 
     // The run directory holds the screenshots and the engine's results file.
     // Neither is ours to keep: screenshots are forwarded live and not retained,
