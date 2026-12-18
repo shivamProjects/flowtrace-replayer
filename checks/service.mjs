@@ -632,6 +632,32 @@ try {
     });
 
     await new Promise((r) => setTimeout(r, 300));
+
+    // R05: Concurrent duplicate dispatch with the same jobExecutionId (including
+    // surrounding whitespace) must return 409 Conflict without clobbering the active runner.
+    const dupRes = await fetch(`${configured.base}/api/v1/replay`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        jobExecutionId: ` ${activeRunId} `,
+        patchId: 'generic',
+        schemaVersion: 1,
+        captureScreenshots: false,
+        steps: [
+          { action: 'navigate', type: 'navigate', url: `${fixtures.origin}/outputs.html` },
+        ],
+      }),
+    });
+    const dupBody = await dupRes.json();
+    assert(
+      dupRes.status === 409 &&
+        dupBody.success === false &&
+        dupBody.code === 'EXECUTION_ALREADY_ACTIVE' &&
+        dupBody.jobExecutionId === activeRunId,
+      'replay/concurrent-duplicate-returns-409-conflict',
+      `status=${dupRes.status} body=${JSON.stringify(dupBody)}`
+    );
+
     const activeCancelRes = await fetch(`${configured.base}/api/v1/replay/${activeRunId}/cancel`, {
       method: 'POST',
       headers: auth,

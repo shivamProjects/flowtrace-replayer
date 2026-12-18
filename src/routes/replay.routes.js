@@ -273,11 +273,23 @@ router.post('/replay', requireServiceToken, async function (req, res) {
     callbackToken = body.callbackToken;
   }
 
-  if (!jobExecutionId || typeof jobExecutionId !== 'string') {
+  if (!jobExecutionId || typeof jobExecutionId !== 'string' || !jobExecutionId.trim()) {
     return res.status(400).json({ success: false, error: 'jobExecutionId is required' });
   }
+  jobExecutionId = jobExecutionId.trim();
   if (!Array.isArray(steps) || steps.length === 0) {
     return res.status(400).json({ success: false, error: 'steps must be a non-empty array' });
+  }
+
+  // R05: Atomically reserve jobExecutionId before launching SpecRunner so concurrent
+  // duplicate dispatches cannot clobber the active runner or break cancellation targeting.
+  if (activeRunners.has(jobExecutionId)) {
+    return res.status(409).json({
+      success: false,
+      code: 'EXECUTION_ALREADY_ACTIVE',
+      error: 'Execution already active for this jobExecutionId',
+      jobExecutionId,
+    });
   }
 
   // Never log `steps` or `parameters`: the platform has already bound real
@@ -526,12 +538,17 @@ router.post('/replay', requireServiceToken, async function (req, res) {
     // an unexpected throw in here actually is.
     console.error(`[replay ${jobExecutionId}] replay threw: ${err.message}`);
   } finally {
-    const wasCancelled = cancelRequestedIds.has(jobExecutionId) || Boolean(runner.stopped);
-    cancelRequestedIds.delete(jobExecutionId);
-    activeRunners.delete(jobExecutionId);
+    const isCurrentOwner = activeRunners.get(jobExecutionId) === runner;
+    const wasCancelled = (isCurrentOwner && cancelRequestedIds.has(jobExecutionId)) || Boolean(runner.stopped);
+    if (isCurrentOwner) {
+      cancelRequestedIds.delete(jobExecutionId);
+      activeRunners.delete(jobExecutionId);
+    }
     clearInterval(heartbeat);
     await runner.close().catch(() => {});
-    recordRecentRunStatus(jobExecutionId, wasCancelled ? 'CANCELLED' : terminalStatus);
+    if (isCurrentOwner) {
+      recordRecentRunStatus(jobExecutionId, wasCancelled ? 'CANCELLED' : terminalStatus);
+    }
     await callbacks.postHeartbeat({ jobExecutionId, phase: 'finished' });
 
     // The run directory holds the screenshots and the engine's results file.
