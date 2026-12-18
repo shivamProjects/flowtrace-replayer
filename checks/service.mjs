@@ -267,7 +267,29 @@ try {
     assert(res.status === 400, 'validate/an-empty-step-array-is-a-400', `got ${res.status}`);
   }
 
-  /* ── 3b. Active cancellation route (PLAT-101) ────────────────────────── */
+  /* ── 3b. Active cancellation route (PLAT-101 / PLAT-101-B) ───────────── */
+
+  {
+    const res = await fetch(`${configured.base}/api/v1/replay/cancel`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({}),
+    });
+    const body = await res.json();
+    assert(res.status === 400, 'cancel/missing-jobExecutionId-answers-400', `got ${res.status}`);
+    assert(
+      body.success === false &&
+        body.accepted === false &&
+        body.activeRunnerFound === false &&
+        body.terminationConfirmed === false &&
+        body.authoritativeStatus === 'UNKNOWN' &&
+        body.cancelled === false &&
+        typeof body.message === 'string' &&
+        body.message.length > 0,
+      'cancel/missing-jobExecutionId-returns-structured-unknown-outcome',
+      JSON.stringify(body)
+    );
+  }
 
   {
     const res = await fetch(`${configured.base}/api/v1/replay/cancel`, {
@@ -277,7 +299,18 @@ try {
     });
     const body = await res.json();
     assert(res.status === 200, 'cancel/cancel-route-answers-200', `got ${res.status}`);
-    assert(body.success === true && body.cancelled === false, 'cancel/cancel-reports-no-active-runner-safely');
+    assert(
+      body.success === true &&
+        body.accepted === false &&
+        body.activeRunnerFound === false &&
+        body.terminationConfirmed === false &&
+        body.authoritativeStatus === 'NOT_RUNNING' &&
+        body.cancelled === false &&
+        typeof body.message === 'string' &&
+        body.message.length > 0,
+      'cancel/cancel-reports-no-active-runner-safely',
+      JSON.stringify(body)
+    );
   }
 
   {
@@ -287,7 +320,18 @@ try {
     });
     const body = await res.json();
     assert(res.status === 200, 'cancel/cancel-by-param-answers-200', `got ${res.status}`);
-    assert(body.success === true && body.cancelled === false, 'cancel/param-reports-no-active-runner-safely');
+    assert(
+      body.success === true &&
+        body.accepted === false &&
+        body.activeRunnerFound === false &&
+        body.terminationConfirmed === false &&
+        body.authoritativeStatus === 'NOT_RUNNING' &&
+        body.cancelled === false &&
+        typeof body.message === 'string' &&
+        body.message.length > 0,
+      'cancel/param-reports-no-active-runner-safely',
+      JSON.stringify(body)
+    );
   }
 
   /* ── 4. The queue path is gone, not merely disabled ────────────────────── */
@@ -547,6 +591,85 @@ try {
       JSON.stringify(outputsPosts[0]?.body ?? null) === '{"outputs":{}}',
       'outputs/captured-nothing-is-an-empty-outputs-property-not-an-empty-body',
       JSON.stringify(outputsPosts[0]?.body ?? null)
+    );
+
+    const cancelCompletedRes = await fetch(`${configured.base}/api/v1/replay/${runId}/cancel`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const cancelCompleted = await cancelCompletedRes.json();
+    assert(
+      cancelCompletedRes.status === 200 &&
+        cancelCompleted.success === true &&
+        cancelCompleted.accepted === false &&
+        cancelCompleted.activeRunnerFound === false &&
+        cancelCompleted.terminationConfirmed === false &&
+        cancelCompleted.authoritativeStatus === 'COMPLETED' &&
+        cancelCompleted.cancelled === false &&
+        typeof cancelCompleted.message === 'string',
+      'cancel/completed-run-returns-authoritative-completed-status',
+      JSON.stringify(cancelCompleted)
+    );
+  }
+
+  {
+    // PLAT-101-B: Cancel an active in-flight run and confirm structured outcome
+    // distinguishes accepted/activeRunnerFound from terminationConfirmed.
+    const activeRunId = 'cancel-active-1';
+    const replayPromise = fetch(`${configured.base}/api/v1/replay`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        jobExecutionId: activeRunId,
+        patchId: 'generic',
+        schemaVersion: 1,
+        captureScreenshots: false,
+        steps: [
+          { action: 'navigate', type: 'navigate', url: `${fixtures.origin}/outputs.html` },
+          { action: 'wait', type: 'wait', durationMs: 15000 },
+        ],
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 300));
+    const activeCancelRes = await fetch(`${configured.base}/api/v1/replay/${activeRunId}/cancel`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const activeCancel = await activeCancelRes.json();
+    assert(
+      activeCancelRes.status === 200 &&
+        activeCancel.success === true &&
+        activeCancel.accepted === true &&
+        activeCancel.activeRunnerFound === true &&
+        (activeCancel.authoritativeStatus === 'CANCELLING' ||
+          activeCancel.authoritativeStatus === 'CANCELLED') &&
+        activeCancel.terminationConfirmed === (activeCancel.authoritativeStatus === 'CANCELLED') &&
+        activeCancel.cancelled === activeCancel.terminationConfirmed &&
+        typeof activeCancel.message === 'string',
+      'cancel/active-run-returns-structured-cancelling-or-cancelled-outcome',
+      JSON.stringify(activeCancel)
+    );
+
+    const replayRes = await replayPromise;
+    await replayRes.text();
+
+    const afterCancelRes = await fetch(`${configured.base}/api/v1/replay/${activeRunId}/cancel`, {
+      method: 'POST',
+      headers: auth,
+    });
+    const afterCancel = await afterCancelRes.json();
+    assert(
+      afterCancelRes.status === 200 &&
+        afterCancel.success === true &&
+        afterCancel.accepted === true &&
+        afterCancel.activeRunnerFound === false &&
+        afterCancel.terminationConfirmed === true &&
+        afterCancel.authoritativeStatus === 'CANCELLED' &&
+        afterCancel.cancelled === true &&
+        typeof afterCancel.message === 'string',
+      'cancel/post-cancel-returns-authoritative-cancelled-confirmed',
+      JSON.stringify(afterCancel)
     );
   }
 

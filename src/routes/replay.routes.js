@@ -65,23 +65,111 @@ const HEARTBEAT_MS = Number(process.env.REPLAY_HEARTBEAT_MS || 15_000);
 
 /** Active in-flight runners keyed by jobExecutionId for prompt cancellation */
 const activeRunners = new Map();
+/** Active jobExecutionIds that received a cancellation request before finishing */
+const cancelRequestedIds = new Set();
+/** Bounded history of recently finished runs keyed by jobExecutionId -> status */
+const MAX_RECENT_RUN_STATUSES = 500;
+const recentRunStatuses = new Map();
+
+function recordRecentRunStatus(jobExecutionId, status) {
+  if (recentRunStatuses.has(jobExecutionId)) {
+    recentRunStatuses.delete(jobExecutionId);
+  }
+  recentRunStatuses.set(jobExecutionId, status);
+  if (recentRunStatuses.size > MAX_RECENT_RUN_STATUSES) {
+    const oldestKey = recentRunStatuses.keys().next().value;
+    recentRunStatuses.delete(oldestKey);
+  }
+}
+
+function isRunnerTerminated(runner) {
+  return Boolean(
+    runner?.child && (runner.child.exitCode !== null || runner.child.signalCode !== null)
+  );
+}
 
 async function handleCancel(jobExecutionId) {
-  if (!jobExecutionId) {
-    return { success: false, error: 'jobExecutionId is required' };
+  const cleanId = typeof jobExecutionId === 'string' ? jobExecutionId.trim() : '';
+  if (!cleanId) {
+    return {
+      success: false,
+      accepted: false,
+      activeRunnerFound: false,
+      terminationConfirmed: false,
+      authoritativeStatus: 'UNKNOWN',
+      cancelled: false,
+      error: 'jobExecutionId is required',
+      message: 'jobExecutionId is required',
+    };
   }
-  const runner = activeRunners.get(jobExecutionId);
+  const runner = activeRunners.get(cleanId);
   if (runner) {
-    console.log(`[replay ${jobExecutionId}] Active abort requested — terminating runner immediately`);
+    cancelRequestedIds.add(cleanId);
+    console.log(`[replay ${cleanId}] Active abort requested — terminating runner immediately`);
     await runner.close().catch(() => {});
-    return { success: true, cancelled: true, message: 'Execution cancelled and process terminated' };
+    const terminated = isRunnerTerminated(runner);
+    return {
+      success: true,
+      accepted: true,
+      activeRunnerFound: true,
+      terminationConfirmed: terminated,
+      authoritativeStatus: terminated ? 'CANCELLED' : 'CANCELLING',
+      cancelled: terminated,
+      message: terminated
+        ? 'Execution cancelled and runner termination confirmed'
+        : 'Cancellation requested; runner termination is pending (SIGTERM sent)',
+    };
   }
-  return { success: true, cancelled: false, message: 'No active execution found for this jobExecutionId' };
+
+  const priorStatus = recentRunStatuses.get(cleanId);
+  if (priorStatus === 'CANCELLED') {
+    return {
+      success: true,
+      accepted: true,
+      activeRunnerFound: false,
+      terminationConfirmed: true,
+      authoritativeStatus: 'CANCELLED',
+      cancelled: true,
+      message: 'Execution is already cancelled and terminated',
+    };
+  }
+  if (priorStatus === 'COMPLETED') {
+    return {
+      success: true,
+      accepted: false,
+      activeRunnerFound: false,
+      terminationConfirmed: false,
+      authoritativeStatus: 'COMPLETED',
+      cancelled: false,
+      message: 'Execution has already completed',
+    };
+  }
+  if (priorStatus === 'UNKNOWN') {
+    return {
+      success: true,
+      accepted: false,
+      activeRunnerFound: false,
+      terminationConfirmed: false,
+      authoritativeStatus: 'UNKNOWN',
+      cancelled: false,
+      message: 'Execution ended without a confirmed terminal status',
+    };
+  }
+
+  return {
+    success: true,
+    accepted: false,
+    activeRunnerFound: false,
+    terminationConfirmed: false,
+    authoritativeStatus: 'NOT_RUNNING',
+    cancelled: false,
+    message: 'No active execution found for this jobExecutionId',
+  };
 }
 
 router.post('/replay/:jobExecutionId/cancel', requireServiceToken, async (req, res) => {
   const result = await handleCancel(req.params.jobExecutionId);
-  return res.status(200).json(result);
+  return res.status(result.success ? 200 : 400).json(result);
 });
 
 router.post('/replay/cancel', requireServiceToken, async (req, res) => {
@@ -198,7 +286,10 @@ router.post('/replay', requireServiceToken, async function (req, res) {
   );
 
   const runner = new SpecRunner(jobExecutionId);
+  recentRunStatuses.delete(jobExecutionId);
+  cancelRequestedIds.delete(jobExecutionId);
   activeRunners.set(jobExecutionId, runner);
+  let terminalStatus = 'UNKNOWN';
 
   // NDJSON, streamed. Committing the headers here rather than at the first
   // event means a client sees the connection is live immediately, and means
@@ -379,6 +470,7 @@ router.post('/replay', requireServiceToken, async function (req, res) {
     await Promise.allSettled(pending);
 
     if (result.crashed) {
+      terminalStatus = (cancelRequestedIds.has(jobExecutionId) || runner.stopped) ? 'CANCELLED' : 'UNKNOWN';
       // No terminal envelope. The body simply ends — that IS the signal
       // (contract §7). Writing a `success: false` envelope here would tell the
       // platform a test failed when in fact nothing reached a verdict, which is
@@ -386,6 +478,10 @@ router.post('/replay', requireServiceToken, async function (req, res) {
       console.error(`[replay ${jobExecutionId}] engine produced no verdict: ${result.error}`);
       return;
     }
+
+    terminalStatus = (result.cancelled || cancelRequestedIds.has(jobExecutionId) || runner.stopped)
+      ? 'CANCELLED'
+      : 'COMPLETED';
 
     // Captured values, sent once now that the run has a verdict — and AWAITED,
     // so the platform can never read the envelope (its "done" signal today)
@@ -415,15 +511,19 @@ router.post('/replay', requireServiceToken, async function (req, res) {
       transactionInfo: result.transactionInfo ?? null,
     });
   } catch (err) {
+    terminalStatus = (cancelRequestedIds.has(jobExecutionId) || runner.stopped) ? 'CANCELLED' : 'UNKNOWN';
     // `err.message` can quote a step, and a resolved step can carry a
     // credential. Keep the detail in this service's log and end the body
     // without an envelope — the platform reads that as CRASHED, which is what
     // an unexpected throw in here actually is.
     console.error(`[replay ${jobExecutionId}] replay threw: ${err.message}`);
   } finally {
+    const wasCancelled = cancelRequestedIds.has(jobExecutionId) || Boolean(runner.stopped);
+    cancelRequestedIds.delete(jobExecutionId);
     activeRunners.delete(jobExecutionId);
     clearInterval(heartbeat);
     await runner.close().catch(() => {});
+    recordRecentRunStatus(jobExecutionId, wasCancelled ? 'CANCELLED' : terminalStatus);
     await callbacks.postHeartbeat({ jobExecutionId, phase: 'finished' });
 
     // The run directory holds the screenshots and the engine's results file.
